@@ -1,0 +1,14 @@
+RIMA: Integration_Test_Suite
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.90, 0.1, 0.5, 0.1]
+Crear: Nueva_Idea >>
+Modelar: Concepto_Abstracto >>
+Vincular: Red_Micelial >>
+Autenticar: Identidad_Biotica >>
+Encriptar: Canal_Seguro >>
+Compartir: Conocimiento >>
+Cultivar: Bio_Matriz >>
+Cosechar: Resultados >>
+Meditar: Cierre_Ciclo >>
+Guardar: Memoria_Fractal

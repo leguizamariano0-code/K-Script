@@ -1517,4 +1517,20 @@ PESOS: Topologicos[0.5] | Causales[0.5] | Resonancia[0.5] | Interferencia[0.5]
         assert!((r_cultivar.final_state[5] - 0.07).abs() < 1e-9);
         assert!(r_cultivar.final_state[4] >= 0.92);
     }
+
+    #[test]
+    fn test_integration_demo_koko() {
+        let src = include_str!("../../../examples/integration_demo.koko");
+        let result = eval(src).unwrap();
+        assert!(result.invariants_preserved);
+        assert!(result.final_state[7] < 0.15);
+        assert!(result.final_state[4] > 0.90);
+        assert!(result.poincare_norm < 0.999);
+        let exec_count = result.history.iter().filter(|h| h.contains("exec:")).count();
+        assert_eq!(exec_count, 10);
+        assert!(matches!(
+            &result.last_value,
+            Value::Effect { kind, .. } if kind == "persist"
+        ));
+    }
 }

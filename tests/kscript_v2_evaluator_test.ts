@@ -2,6 +2,9 @@
 // Replica los 13 tests de `korivm/src/kscript/evaluator.rs`.
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ParserV2 } from '../src/kscript/parserV2';
 import {
   Evaluator,
@@ -572,6 +575,26 @@ run('T19: test_lote6_cultivar', () => {
   assertNear(rCultivar.finalState[2], 0.08, 1e-9);
   assertNear(rCultivar.finalState[5], 0.07, 1e-9);
   assert.ok(rCultivar.finalState[4] >= 0.92);
+});
+
+// T20: Test de Integración Semántica (.koko completo)
+run('T20: test_integration_demo_koko', () => {
+  const demoPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../examples/integration_demo.koko'
+  );
+  const src = fs.readFileSync(demoPath, 'utf8');
+  const r = evalSrc(src);
+  assert.equal(r.invariantsPreserved, true);
+  assert.ok(r.finalState[7] < 0.15);
+  assert.ok(r.finalState[4] > 0.9);
+  assert.ok(r.poincareNorm < 0.999);
+  const execCount = r.history.filter((h) => h.includes('exec:')).length;
+  assert.equal(execCount, 10);
+  assert.equal(r.lastValue.kind, 'Effect');
+  if (r.lastValue.kind === 'Effect') {
+    assert.equal(r.lastValue.effectType, 'persist');
+  }
 });
 
 console.log(`\nEVALUATOR_V2_PARITY: ${passed}/${passed} passed`);
