@@ -12,14 +12,14 @@ authors = ["Mariano Leguiza"]
 [lib]
 name = "korivm"
 path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# MVP: sin dependencias externas.
-# Los módulos usan std (Vec, HashMap, String) — no_std se evaluará
-# cuando portemos al ESP32.
+# Core sin dependencias de runtime externas; wasm-bindgen habilita el target WASM.
+wasm-bindgen = "0.2"
 
 [dev-dependencies]
-# Nada aún. Si agregamos benchmarks: criterion = "0.5"
+proptest = "1.4"
 
 [profile.release]
 opt-level = 3

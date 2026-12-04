@@ -96,6 +96,7 @@ export type {
   EvalErrorDetail,
   ExecutionContext,
   EvaluationResult,
+  LayoutTree,
 } from './evaluatorV2';
 
 export {
@@ -107,3 +108,17 @@ export {
   normalizeSolfeggio,
   valueKindName,
 } from './evaluatorV2';
+
+// ---- Bridge WASM (Rust korivm + fallback TS) ----
+export type {
+  KoriEngineKind,
+  WasmEngineStats,
+  WasmEvaluationMeta,
+} from './wasmBridge';
+
+export {
+  initWasmEngine,
+  evaluateKokoWasm,
+  evaluateKokoWasmWithMeta,
+  getWasmEngineStats,
+} from './wasmBridge';

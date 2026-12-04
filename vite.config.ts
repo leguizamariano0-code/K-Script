@@ -4,8 +4,20 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  optimizeDeps: {
+    entries: ['index.html'],
+  },
   server: {
     host: '0.0.0.0',
     port: 3000,
+    watch: {
+      ignored: [
+        '**/korivm/**',
+        '**/tests/**',
+        '**/examples/**',
+        '**/.git/**',
+        '**/dist/**',
+      ],
+    },
   },
 });

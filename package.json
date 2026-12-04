@@ -10,7 +10,7 @@
     "build": "tsc && vite build",
     "lint": "tsc --noEmit",
     "preview": "vite preview",
-    "test:ts": "tsx tests/kscript_v2_lexer_test.ts && tsx tests/kscript_v2_parser_test.ts && tsx tests/kscript_v2_evaluator_test.ts && tsx tests/kscript_v2_cutover_test.ts && tsx tests/kscript_v2_roundtrip_hello_world.test.ts"
+    "test:ts": "tsx tests/kscript_v2_lexer_test.ts && tsx tests/kscript_v2_parser_test.ts && tsx tests/kscript_v2_evaluator_test.ts && tsx tests/kscript_v2_cutover_test.ts && tsx tests/kscript_v2_roundtrip_hello_world.test.ts && tsx tests/kscript_v2_wasm_bridge_test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

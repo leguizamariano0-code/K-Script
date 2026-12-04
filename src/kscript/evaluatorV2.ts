@@ -10,6 +10,7 @@ import type {
   InvariantExpr,
   WeightsBlock,
   Vector8,
+  LayoutSection,
 } from './ast';
 import { validateWeightsSum } from './ast';
 import { KSCRIPT_VERBS } from './dictionary';
@@ -95,12 +96,15 @@ export class EvalError extends Error {
 // CONTEXTO DE EJECUCIÓN
 // ============================================================================
 
+export type LayoutTree = LayoutSection[];
+
 export interface ExecutionContext {
   state: Vector8;
   invariants: InvariantExpr[];
   frequencies: number[];
   weights?: WeightsBlock;
   topology: Map<string, Parametro>;
+  layout: LayoutTree;
   variables: Map<string, Value>;
   lastResult: Value;
   history: string[];
@@ -114,6 +118,7 @@ export function createContext(): ExecutionContext {
     frequencies: [0.174, 0.285, 0.396, 0.417, 0.432, 0.528, 0.639, 0.741, 0.852, 0.963],
     weights: undefined,
     topology: new Map(),
+    layout: [],
     variables: new Map(),
     lastResult: { kind: 'Null' },
     history: [],
@@ -130,6 +135,7 @@ export interface EvaluationResult {
   invariantsPreserved: boolean;
   topology: Map<string, Parametro>;
   weights?: WeightsBlock;
+  layout?: LayoutTree;
   lastValue: Value;
   history: string[];
 }
@@ -269,6 +275,7 @@ export class Evaluator {
       invariantsPreserved: true,
       topology: ctx.topology,
       weights: ctx.weights,
+      layout: ctx.layout,
       lastValue: ctx.lastResult,
       history: ctx.history,
     };
@@ -390,8 +397,12 @@ export class Evaluator {
         return;
 
       case 'Layout':
-      case 'LayoutMap':
         ctx.history.push('layout registrado (no ejecutado en MVP)');
+        return;
+
+      case 'LayoutMap':
+        ctx.layout = [...node.map.sections];
+        ctx.history.push(`layout map: ${node.map.sections.length} secciones`);
         return;
 
       case 'Comment':

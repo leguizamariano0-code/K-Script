@@ -106,6 +106,8 @@ pub struct ExecutionContext {
     pub weights: Option<WeightsBlock>,
     /// Capa 1: invariantes topológicos.
     pub topology: HashMap<String, Parametro>,
+    /// Mapa de layout declarado (`🗺️[...]`).
+    pub layout: Vec<LayoutSection>,
     /// Variables locales (para pipelines, @last, etc.).
     pub variables: HashMap<String, Value>,
     /// Resultado del último statement.
@@ -125,6 +127,7 @@ impl ExecutionContext {
             ],
             weights: None,
             topology: HashMap::new(),
+            layout: Vec::new(),
             variables: HashMap::new(),
             last_result: Value::Null,
             history: Vec::new(),
@@ -174,6 +177,7 @@ pub struct EvaluationResult {
     pub invariants_preserved: bool,
     pub topology: HashMap<String, Parametro>,
     pub weights: Option<WeightsBlock>,
+    pub layout: Vec<LayoutSection>,
     pub last_value: Value,
     pub history: Vec<String>,
 }
@@ -223,6 +227,7 @@ impl Evaluator {
             invariants_preserved: true,
             topology: ctx.topology,
             weights: ctx.weights,
+            layout: ctx.layout,
             last_value: ctx.last_result.clone(),
             history: ctx.history,
         })
@@ -334,9 +339,13 @@ impl Evaluator {
                     Self::execute_statement(ctx, sub)?;
                 }
             }
-            StatementKind::Layout(_) | StatementKind::LayoutMap(_) => {
+            StatementKind::Layout(_) => {
                 // MVP: registrar en historia; layouts se resuelven en el renderer
                 ctx.log("layout registrado (no ejecutado en MVP)");
+            }
+            StatementKind::LayoutMap(map) => {
+                ctx.layout = map.sections.clone();
+                ctx.log(format!("layout map: {} secciones", map.sections.len()));
             }
             StatementKind::Comment(_) => {
                 // Ignorar

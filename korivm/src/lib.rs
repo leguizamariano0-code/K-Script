@@ -18,6 +18,7 @@
 //! ```
 
 pub mod kscript;
+pub mod wasm;
 
 // Re-exports para uso cómodo: `use korivm::Parser;`
 pub use kscript::{

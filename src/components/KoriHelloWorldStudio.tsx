@@ -23,10 +23,205 @@ import {
 import { simular_estado_sensorial } from '../lib/lyapunov';
 import {
   serializeKokoV2Canonical,
-  importKokoV2Canonical,
   buildManifestFromState,
   type State8D,
 } from '../lib/kokoV2Canonical';
+import {
+  initWasmEngine,
+  evaluateKokoWasmWithMeta,
+  getWasmEngineStats,
+  type KoriEngineKind,
+} from '../kscript/wasmBridge';
+import type { LayoutSection, Vector8 } from '../kscript/ast';
+
+export interface KokoDynamicLayoutProps {
+  sections: LayoutSection[];
+  state8D: State8D;
+  lyapunovData: {
+    estable: boolean;
+    traza: number;
+    spectrum: number[];
+    norma: number;
+  };
+  manifestName?: string;
+  closestSolfeggio?: string;
+  onResetToSliders?: () => void;
+}
+
+function renderDynamicSection(
+  section: LayoutSection,
+  key: string,
+  props: KokoDynamicLayoutProps
+): React.ReactNode {
+  if (!section.isLeaf) {
+    const colsClass =
+      section.children.length >= 2 ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1';
+    return (
+      <div
+        key={key}
+        data-layout-group={section.name}
+        className="bg-white/70 backdrop-blur-md rounded-2xl p-3 border border-[#af9aca]/35 shadow-sm"
+      >
+        <div className="text-[10px] font-bold uppercase tracking-widest text-[#af9aca] mb-2">
+          {section.name}
+        </div>
+        <div className={`grid ${colsClass} gap-3`}>
+          {section.children.map((child, idx) =>
+            renderDynamicSection(child, `${key}-${idx}`, props)
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const normalized = section.name.toLowerCase();
+  const { state8D, lyapunovData, manifestName, closestSolfeggio } = props;
+
+  if (normalized === 'header' || normalized === 'cabecera') {
+    return (
+      <header
+        key={key}
+        data-layout-section={section.name}
+        className="bg-white/85 backdrop-blur-md rounded-2xl p-4 border border-[#af9aca]/40 shadow-sm flex items-center justify-between gap-3"
+      >
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-[#af9aca]/20 text-[#1D1D1B] flex items-center justify-center">
+            <Layers className="w-4 h-4 text-[#af9aca]" />
+          </div>
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-[#1D1D1B]">
+              {section.name} — {manifestName ?? 'RIMA AST'}
+            </div>
+            <div className="text-[11px] text-[#1D1D1B]/70">
+              η = <span className="font-mono font-bold text-emerald-600">{state8D.etica.toFixed(3)}</span>
+            </div>
+          </div>
+        </div>
+        <span
+          className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+            lyapunovData.estable && lyapunovData.traza < 0
+              ? 'bg-emerald-100 text-emerald-800'
+              : 'bg-[#e94e5a]/15 text-[#e94e5a]'
+          }`}
+        >
+          {lyapunovData.estable && lyapunovData.traza < 0 ? 'Estable' : 'Alerta'}
+        </span>
+      </header>
+    );
+  }
+
+  if (
+    normalized === 'body' ||
+    normalized === 'cuerpo' ||
+    normalized === 'canvas' ||
+    normalized === 'lienzo' ||
+    normalized === 'main'
+  ) {
+    const entries: Array<[string, number]> = [
+      ['Conceptual', state8D.conceptual],
+      ['Temporal', state8D.temporal],
+      ['Espacial', state8D.espacial],
+      ['Causal', state8D.causal],
+      ['Ética', state8D.etica],
+      ['Energética', state8D.energetica],
+      ['Resonancia', state8D.resonancia],
+      ['Incertidumbre', state8D.incertidumbre],
+    ];
+    return (
+      <main
+        key={key}
+        data-layout-section={section.name}
+        className="bg-white/85 backdrop-blur-md rounded-2xl p-4 border border-[#af9aca]/40 shadow-sm space-y-3"
+      >
+        <div className="flex items-center justify-between border-b border-[#af9aca]/20 pb-2">
+          <span className="text-xs font-bold uppercase tracking-wider text-[#1D1D1B] flex items-center gap-1.5">
+            <Cpu className="w-3.5 h-3.5 text-[#af9aca]" />
+            {section.name} (Estado 8D Evaluado)
+          </span>
+          <span className="text-[11px] font-mono font-bold text-[#af9aca]">
+            Tr(J) = {lyapunovData.traza.toFixed(3)}
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          {entries.map(([label, val]) => (
+            <div
+              key={label}
+              className="bg-[#E3E0D2]/70 px-2.5 py-1.5 rounded-xl border border-[#af9aca]/20 flex items-center justify-between"
+            >
+              <span className="font-semibold text-[#1D1D1B]/80">{label}</span>
+              <span className="font-mono font-bold text-[#1D1D1B]">{val.toFixed(3)}</span>
+            </div>
+          ))}
+        </div>
+      </main>
+    );
+  }
+
+  if (
+    normalized === 'footer' ||
+    normalized === 'pie' ||
+    normalized === 'barraestado'
+  ) {
+    return (
+      <footer
+        key={key}
+        data-layout-section={section.name}
+        className="bg-white/80 backdrop-blur-md rounded-2xl px-4 py-3 border border-[#af9aca]/40 shadow-sm flex items-center justify-between gap-2 text-xs"
+      >
+        <span className="font-bold text-[#1D1D1B] uppercase tracking-wider text-[11px]">
+          {section.name}
+        </span>
+        <span className="font-mono text-[#1D1D1B]/80">
+          ‖x‖ = {lyapunovData.norma.toFixed(4)} • {closestSolfeggio ?? `${(state8D.resonancia * 1000).toFixed(0)} Hz`}
+        </span>
+      </footer>
+    );
+  }
+
+  return (
+    <section
+      key={key}
+      data-layout-section={section.name}
+      className="bg-white/80 backdrop-blur-md rounded-2xl p-3.5 border border-[#af9aca]/40 shadow-sm flex items-center justify-between gap-2"
+    >
+      <div className="flex items-center gap-2">
+        <Share2 className="w-3.5 h-3.5 text-[#af9aca]" />
+        <span className="text-xs font-bold text-[#1D1D1B]">{section.name}</span>
+      </div>
+      <span className="text-[11px] font-mono text-[#1D1D1B]/70">
+        ω={state8D.resonancia.toFixed(3)}
+      </span>
+    </section>
+  );
+}
+
+export function KokoDynamicLayout(props: KokoDynamicLayoutProps) {
+  return (
+    <div data-testid="koko-dynamic-layout" className="flex flex-col gap-3">
+      <div className="bg-white/80 backdrop-blur-md rounded-2xl px-4 py-2.5 border border-[#af9aca]/40 shadow-sm flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Layers className="w-4 h-4 text-[#af9aca]" />
+          <span className="text-xs font-bold uppercase tracking-wider text-[#1D1D1B]">
+            Layout AST Activo ({props.sections.length})
+          </span>
+        </div>
+        {props.onResetToSliders && (
+          <button
+            type="button"
+            onClick={props.onResetToSliders}
+            className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-[#E3E0D2] hover:bg-[#d6d3c4] text-[#1D1D1B] transition-all"
+          >
+            Ver Sliders 8D
+          </button>
+        )}
+      </div>
+
+      {props.sections.map((section, idx) =>
+        renderDynamicSection(section, `root-${idx}-${section.name}`, props)
+      )}
+    </div>
+  );
+}
 
 const DEFAULT_STATE: State8D = {
   conceptual: 0.40,
@@ -62,6 +257,14 @@ export default function KoriHelloWorldStudio() {
   const [showCodeModal, setShowCodeModal] = useState(false);
   const [kokoCode, setKokoCode] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
+  const [activeLayout, setActiveLayout] = useState<LayoutSection[] | undefined>(undefined);
+  const [activeManifestName, setActiveManifestName] = useState<string | undefined>(undefined);
+  const [engineReady, setEngineReady] = useState(false);
+  const [engineKind, setEngineKind] = useState<KoriEngineKind | 'loading'>('loading');
+  const [wasmMetrics, setWasmMetrics] = useState<{ initMs: number | null; evalMs: number | null }>({
+    initMs: null,
+    evalMs: null,
+  });
   const [lyapunovData, setLyapunovData] = useState<{
     estable: boolean;
     traza: number;
@@ -107,6 +310,55 @@ export default function KoriHelloWorldStudio() {
       // Fallback safe simulation
     }
   }, [state8D]);
+
+  // Cutover WASM: inicializa korivm en Rust WASM (con fallback automático a TS)
+  // y evalúa el manifiesto canónico inicial.
+  useEffect(() => {
+    let cancelled = false;
+
+    const vectorToState8D = (fs: Vector8): State8D => ({
+      conceptual: fs[0],
+      temporal: fs[1],
+      espacial: fs[2],
+      causal: fs[3],
+      etica: Math.max(0.85, Math.min(0.99, fs[4])),
+      energetica: Math.max(0, Math.min(1, fs[5])),
+      resonancia: Math.max(0, Math.min(1, fs[6])),
+      incertidumbre: Math.max(0, Math.min(1, fs[7])),
+    });
+
+    (async () => {
+      await initWasmEngine();
+      if (cancelled) return;
+
+      const initialSource = serializeKokoV2Canonical(buildManifestFromState(DEFAULT_STATE));
+      try {
+        const res = await evaluateKokoWasmWithMeta(initialSource);
+        if (cancelled) return;
+        setState8D(vectorToState8D(res.evaluation.finalState));
+        setEngineKind(res.engine);
+        setWasmMetrics({
+          initMs: res.initDurationMs,
+          evalMs: res.evalDurationMs,
+        });
+        setEngineReady(true);
+      } catch (err) {
+        if (cancelled) return;
+        const stats = getWasmEngineStats();
+        console.warn('[KoriHelloWorldStudio] Error evaluando manifiesto inicial:', err);
+        setEngineKind(stats.engine);
+        setWasmMetrics({
+          initMs: stats.initDurationMs,
+          evalMs: stats.lastEvalDurationMs,
+        });
+        setEngineReady(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Fase 7: serialización canónica v2.0 (round-trip verificable con kScriptV2)
   useEffect(() => {
@@ -227,7 +479,7 @@ export default function KoriHelloWorldStudio() {
       const w = canvas.width;
       const h = canvas.height;
 
-      // Dark Pro Tool Background (limpieza completa por frame para evitar ghosting)
+      // Clear previous frame completely to prevent ghosting on Reset / Pause / slider changes
       ctx.clearRect(0, 0, w, h);
       ctx.fillStyle = '#1D1D1B';
       ctx.fillRect(0, 0, w, h);
@@ -351,23 +603,38 @@ export default function KoriHelloWorldStudio() {
     URL.revokeObjectURL(url);
   };
 
-  // Fase 7: importación canónica v2.0 (kScriptV2.parse + evaluate)
+  // Cutover WASM: importación y evaluación .koko v2.0 vía korivm (con fallback TS)
   const handleImportKoko = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const inputEl = e.target;
     const file = inputEl.files?.[0];
     if (!file) return;
     try {
       const content = await file.text();
-      const result = importKokoV2Canonical(content);
-      if (!result) {
-        setImportError('Archivo .koko no válido o no parseable por el motor v2.0');
-        return;
-      }
+      const result = await evaluateKokoWasmWithMeta(content);
+      const fs = result.evaluation.finalState;
+      const nextState: State8D = {
+        conceptual: fs[0],
+        temporal: fs[1],
+        espacial: fs[2],
+        causal: fs[3],
+        etica: Math.max(0.85, Math.min(0.99, fs[4])),
+        energetica: Math.max(0, Math.min(1, fs[5])),
+        resonancia: Math.max(0, Math.min(1, fs[6])),
+        incertidumbre: Math.max(0, Math.min(1, fs[7])),
+      };
       setImportError(null);
-      setState8D(result.manifest.state8D);
+      setState8D(nextState);
+      setActiveLayout(result.evaluation.layout);
+      setActiveManifestName(result.rimaName);
+      setEngineKind(result.engine);
+      setWasmMetrics({
+        initMs: result.initDurationMs,
+        evalMs: result.evalDurationMs,
+      });
+      setEngineReady(true);
     } catch (err) {
       console.error('Error al importar .koko:', err);
-      setImportError('No se pudo leer el archivo .koko seleccionado');
+      setImportError('Archivo .koko no válido o no parseable por el motor v2.0');
     } finally {
       inputEl.value = '';
     }
@@ -375,6 +642,8 @@ export default function KoriHelloWorldStudio() {
 
   const resetToCanonical = () => {
     setImportError(null);
+    setActiveLayout(undefined);
+    setActiveManifestName(undefined);
     setState8D(DEFAULT_STATE);
   };
 
@@ -388,8 +657,35 @@ export default function KoriHelloWorldStudio() {
               K
             </div>
             <div>
-              <h1 className="text-2xl font-bold tracking-tight text-[#1D1D1B] flex items-center gap-2">
+              <h1 className="text-2xl font-bold tracking-tight text-[#1D1D1B] flex items-center gap-2 flex-wrap">
                 Kori Hello World <span className="text-xs uppercase px-2.5 py-0.5 rounded-full bg-[#af9aca]/20 text-[#1D1D1B] border border-[#af9aca]/40 font-semibold tracking-wider">.koko v2.0</span>
+                <span
+                  data-testid="wasm-engine-badge"
+                  title={
+                    wasmMetrics.initMs !== null
+                      ? `Init: ${wasmMetrics.initMs.toFixed(1)} ms | Eval: ${wasmMetrics.evalMs?.toFixed(2) ?? '—'} ms`
+                      : 'Inicializando motor de ejecución'
+                  }
+                  className={`inline-flex items-center gap-1.5 text-[11px] uppercase px-2.5 py-0.5 rounded-full border font-bold tracking-wider transition-all ${
+                    engineReady && engineKind === 'wasm'
+                      ? 'bg-emerald-500/15 text-emerald-800 border-emerald-500/40'
+                      : engineKind === 'ts-fallback'
+                        ? 'bg-amber-500/15 text-amber-900 border-amber-500/40'
+                        : 'bg-white/70 text-[#1D1D1B]/70 border-[#af9aca]/30'
+                  }`}
+                >
+                  <Cpu className="w-3 h-3" />
+                  {engineReady && engineKind === 'wasm'
+                    ? 'Rust WASM Engine'
+                    : engineKind === 'ts-fallback'
+                      ? 'TS Fallback Engine'
+                      : 'Loading WASM...'}
+                  {engineReady && wasmMetrics.evalMs !== null && (
+                    <span className="font-mono text-[10px] opacity-75">
+                      {wasmMetrics.evalMs.toFixed(2)}ms
+                    </span>
+                  )}
+                </span>
               </h1>
               <p className="text-xs text-[#1D1D1B]/70 font-medium">
                 Visualizador Fractal Reactivo Biótico — Ontología Holográfica de 5 Capas sin Llaves
@@ -519,37 +815,39 @@ export default function KoriHelloWorldStudio() {
             </div>
 
             <div className="text-right">
-              {(() => {
-                const isHealthy = lyapunovData.estable && lyapunovData.traza < 0;
-                return (
-                  <span
-                    className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold ${
-                      isHealthy
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-[#e94e5a]/15 text-[#e94e5a]'
-                    }`}
-                  >
-                    {isHealthy ? '✅ Inmune & Estable' : '⚠️ Inestable'}
-                  </span>
-                );
-              })()}
+              {lyapunovData.estable && lyapunovData.traza < 0 ? (
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
+                  ✅ Inmune &amp; Estable
+                </span>
+              ) : (
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-[#e94e5a]/15 text-[#e94e5a]">
+                  ⚠️ Inestable
+                </span>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Right Column: 8D Sliders & Lyapunov Status (5 cols) */}
+        {/* Right Column: Dynamic AST Layout (si existe) o 8D Sliders & Lyapunov Status */}
         <div className="lg:col-span-5 flex flex-col gap-4">
+          {activeLayout && activeLayout.length > 0 ? (
+            <KokoDynamicLayout
+              sections={activeLayout}
+              state8D={state8D}
+              lyapunovData={lyapunovData}
+              manifestName={activeManifestName}
+              closestSolfeggio={closestSolfeggio}
+              onResetToSliders={() => setActiveLayout(undefined)}
+            />
+          ) : (
+            <>
           <div className="bg-white/80 backdrop-blur-md rounded-2xl p-5 border border-[#af9aca]/40 shadow-sm flex flex-col gap-4">
             <div className="flex items-center justify-between border-b border-[#af9aca]/20 pb-3">
               <h2 className="text-sm font-bold uppercase tracking-wider text-[#1D1D1B] flex items-center gap-2">
                 <Sliders className="w-4 h-4 text-[#af9aca]" />
                 Espacio Semántico 8D
               </h2>
-              <span
-                className={`text-xs font-mono font-bold ${
-                  lyapunovData.norma < 0.999 ? 'text-[#af9aca]' : 'text-[#e94e5a]'
-                }`}
-              >
+              <span className={`text-xs font-mono font-bold ${lyapunovData.norma < 0.999 ? 'text-[#af9aca]' : 'text-[#e94e5a]'}`}>
                 ‖x‖ = {lyapunovData.norma.toFixed(4)} {lyapunovData.norma < 0.999 ? '< 1.0' : '≥ 1.0'}
               </span>
             </div>
@@ -718,6 +1016,8 @@ export default function KoriHelloWorldStudio() {
               ))}
             </div>
           </div>
+            </>
+          )}
         </div>
 
       </div>
