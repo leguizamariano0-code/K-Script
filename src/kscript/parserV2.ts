@@ -9,6 +9,7 @@ import {
   spanned,
   createVerbRef,
   createSubjectRef,
+  parseResiduoData,
   type Span,
   type Statement,
   type StatementKind,
@@ -351,8 +352,30 @@ export class ParserV2 {
   private parseNamedParamBracket(): NamedParam {
     const key = this.expectIdentifier();
     this.expect('openBracket');
-    const value = this.parseParam();
+    const rawValue = this.parseParam();
     this.expect('closeBracket');
+
+    let value = rawValue;
+    if (rawValue.kind === 'String') {
+      const kl = key.toLowerCase();
+      const isMediaKey =
+        kl === 'imagen' ||
+        kl === 'image' ||
+        kl === 'foto' ||
+        kl === 'base64' ||
+        kl === 'binario' ||
+        kl === 'media' ||
+        kl === 'data';
+      if (isMediaKey || rawValue.value.trimStart().startsWith('data:')) {
+        const hint =
+          kl === 'imagen' || kl === 'image' || kl === 'foto' ? 'image' : undefined;
+        const parsed = parseResiduoData(rawValue.value, hint);
+        if (parsed) {
+          value = { kind: 'ResiduoData', value: parsed };
+        }
+      }
+    }
+
     return { key, value };
   }
 
@@ -598,6 +621,11 @@ export class ParserV2 {
     this.advance();
     let nCols: number | undefined;
     if (this.consumeOptional('colon')) {
+      if (this.check('integer')) {
+        nCols = this.expectInteger();
+        this.consumeOptional('colon');
+      }
+    } else if (this.check('integer')) {
       nCols = this.expectInteger();
       this.consumeOptional('colon');
     }

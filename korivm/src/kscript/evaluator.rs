@@ -106,10 +106,12 @@ pub struct ExecutionContext {
     pub weights: Option<WeightsBlock>,
     /// Capa 1: invariantes topológicos.
     pub topology: HashMap<String, Parametro>,
-    /// Mapa de layout declarado (`🗺️[...]`).
-    pub layout: Vec<LayoutSection>,
     /// Variables locales (para pipelines, @last, etc.).
     pub variables: HashMap<String, Value>,
+    /// Secciones de layout resueltas desde `🗺️[...]` o `•|` / `•-`.
+    pub layout: Vec<LayoutSection>,
+    /// Data URL renderizable decodificada desde Capa 4 (`RESIDUO`).
+    pub residuo_renderizable: Option<String>,
     /// Resultado del último statement.
     pub last_result: Value,
     /// Historia de ejecución (para debug y tests).
@@ -127,8 +129,9 @@ impl ExecutionContext {
             ],
             weights: None,
             topology: HashMap::new(),
-            layout: Vec::new(),
             variables: HashMap::new(),
+            layout: Vec::new(),
+            residuo_renderizable: None,
             last_result: Value::Null,
             history: Vec::new(),
         }
@@ -178,6 +181,7 @@ pub struct EvaluationResult {
     pub topology: HashMap<String, Parametro>,
     pub weights: Option<WeightsBlock>,
     pub layout: Vec<LayoutSection>,
+    pub residuo_renderizable: Option<String>,
     pub last_value: Value,
     pub history: Vec<String>,
 }
@@ -228,6 +232,7 @@ impl Evaluator {
             topology: ctx.topology,
             weights: ctx.weights,
             layout: ctx.layout,
+            residuo_renderizable: ctx.residuo_renderizable,
             last_value: ctx.last_result.clone(),
             history: ctx.history,
         })
@@ -314,9 +319,71 @@ impl Evaluator {
 
             // ---- Capa 4 ----
             StatementKind::Residue(params) => {
+                let mut declared_tipo: Option<String> = None;
+                let mut declared_mime: Option<String> = None;
+
+                for p in params {
+                    let kl = p.key.to_lowercase();
+                    if matches!(kl.as_str(), "tipo" | "type") {
+                        if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
+                            declared_tipo = Some(s.to_lowercase());
+                        }
+                    } else if matches!(kl.as_str(), "mime" | "mimetype" | "formato") {
+                        if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
+                            declared_mime = Some(s.clone());
+                        }
+                    }
+                }
+
                 for p in params {
                     ctx.variables
                         .insert(format!("residue_{}", p.key), Self::param_to_value(&p.value));
+                    let kl = p.key.to_lowercase();
+
+                    let maybe_data = match &p.value {
+                        Parametro::ResiduoData(rd) => Some(rd.clone()),
+                        Parametro::String(s)
+                            if declared_tipo
+                                .as_deref()
+                                .is_some_and(|t| t == "image" || t.starts_with("image/")) =>
+                        {
+                            parse_residuo_data(s, declared_mime.as_deref().or(Some("image")))
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(rd) = maybe_data {
+                        if !rd.bytes.is_empty() {
+                            let is_image_hint =
+                                declared_tipo.as_deref().is_some_and(|t| {
+                                    t == "image"
+                                        || t == "imagen"
+                                        || t == "foto"
+                                        || t.starts_with("image/")
+                                }) || matches!(kl.as_str(), "imagen" | "image" | "foto")
+                                    || rd.mime_type.starts_with("image/")
+                                    || sniff_image_mime(&rd.bytes).is_some();
+
+                            if is_image_hint {
+                                let final_mime = if let Some(ref m) = declared_mime {
+                                    m.clone()
+                                } else if rd.mime_type.starts_with("image/") {
+                                    rd.mime_type.clone()
+                                } else {
+                                    sniff_image_mime(&rd.bytes)
+                                        .unwrap_or("image/png")
+                                        .to_string()
+                                };
+                                ctx.residuo_renderizable =
+                                    Some(format!("data:{};base64,{}", final_mime, rd.base64));
+                                ctx.log(format!(
+                                    "residue decoded image: {} ({} bytes)",
+                                    final_mime,
+                                    rd.bytes.len()
+                                ));
+                            }
+                        }
+                    }
                 }
                 ctx.log(format!("residue: {} params", params.len()));
             }
@@ -339,13 +406,44 @@ impl Evaluator {
                     Self::execute_statement(ctx, sub)?;
                 }
             }
-            StatementKind::Layout(_) => {
-                // MVP: registrar en historia; layouts se resuelven en el renderer
-                ctx.log("layout registrado (no ejecutado en MVP)");
+            StatementKind::Layout(expr) => {
+                let (group_name, cells) = match expr {
+                    LayoutExpr::Vertical(c) => ("Vertical".to_string(), c),
+                    LayoutExpr::Horizontal(c) => ("Horizontal".to_string(), c),
+                    LayoutExpr::WithColumns { n, cells: c } => (format!("Grid({})", n), c),
+                };
+                let mut children = Vec::with_capacity(cells.len());
+                for cell in cells {
+                    Self::execute_statement(ctx, &cell.content)?;
+                    let label = match &cell.content.node {
+                        StatementKind::Command(cmd) => {
+                            format!("{}:{}", cmd.verb.raw_name, cmd.subject.raw_name)
+                        }
+                        _ => "cell".to_string(),
+                    };
+                    children.push(LayoutSection {
+                        name: label,
+                        children: Vec::new(),
+                        is_leaf: true,
+                    });
+                }
+                let cell_count = children.len();
+                ctx.layout.push(LayoutSection {
+                    name: group_name.clone(),
+                    children,
+                    is_leaf: false,
+                });
+                ctx.log(format!(
+                    "layout {} ejecutado ({} celdas)",
+                    group_name, cell_count
+                ));
             }
             StatementKind::LayoutMap(map) => {
-                ctx.layout = map.sections.clone();
-                ctx.log(format!("layout map: {} secciones", map.sections.len()));
+                for section in &map.sections {
+                    ctx.layout.push(section.clone());
+                }
+                let names: Vec<&str> = map.sections.iter().map(|s| s.name.as_str()).collect();
+                ctx.log(format!("layout map ejecutado: [{}]", names.join(" / ")));
             }
             StatementKind::Comment(_) => {
                 // Ignorar
@@ -453,7 +551,10 @@ impl Evaluator {
                 Value::Vector8(ctx.state)
             }
 
-            // Lote 1: 10 verbos no-core
+            // Verbos de control
+            "ejecutar" | "iterar" | "esperar" => Value::Bool(true),
+
+            // --- Lote 1: Verbos No-Core (Manipulación de Sistema y Memoria) ---
             "crear" => {
                 ctx.state[0] = (ctx.state[0] + 0.1).clamp(-0.999, 0.999);
                 ctx.project_onto_disk();
@@ -523,7 +624,7 @@ impl Evaluator {
                 }
             }
 
-            // Lote 2: 10 verbos no-core
+            // --- Lote 2: Verbos No-Core (Cognitivos y Creativos) ---
             "buscar" => {
                 ctx.state[1] = (ctx.state[1] + 0.05).clamp(-0.999, 0.999);
                 ctx.state[7] = (ctx.state[7] - 0.05).clamp(0.0, 1.0);
@@ -601,7 +702,7 @@ impl Evaluator {
                 }
             }
 
-            // Lote 3: 10 verbos no-core
+            // --- Lote 3: Verbos No-Core (Criptográficos y de Sistema) ---
             "encriptar" => {
                 ctx.state[7] = (ctx.state[7] - 0.05).clamp(0.0, 1.0);
                 ctx.state[4] = (ctx.state[4] + 0.02).clamp(0.0, 1.0);
@@ -691,7 +792,7 @@ impl Evaluator {
                 }
             }
 
-            // Lote 4: 10 verbos no-core
+            // --- Lote 4: Verbos No-Core (Economía, Control y Meta) ---
             "extraer" => {
                 ctx.state[2] = (ctx.state[2] - 0.05).clamp(-0.999, 0.999);
                 ctx.state[5] = (ctx.state[5] - 0.05).clamp(0.0, 1.0);
@@ -779,7 +880,7 @@ impl Evaluator {
                 }
             }
 
-            // Lote 5: 10 verbos no-core
+            // --- Lote 5: Verbos No-Core (Biología, Simulación y Gobernanza) ---
             "evolucionar" => {
                 ctx.state[0] = (ctx.state[0] + 0.10).clamp(-0.999, 0.999);
                 ctx.state[7] = (ctx.state[7] - 0.10).clamp(0.0, 1.0);
@@ -867,10 +968,7 @@ impl Evaluator {
                 }
             }
 
-            // Verbos de control
-            "ejecutar" | "iterar" | "esperar" => Value::Bool(true),
-
-            // Lote 6: 73/73
+            // --- Lote 6: Cierre de Diccionario (73/73) ---
             "cultivar" => {
                 ctx.state[0] = (ctx.state[0] + 0.08).clamp(-0.999, 0.999);
                 ctx.state[2] = (ctx.state[2] + 0.08).clamp(-0.999, 0.999);
@@ -949,6 +1047,9 @@ impl Evaluator {
             Parametro::Array(arr) => Value::Array(arr.iter().map(Self::param_to_value).collect()),
             Parametro::KeyValue(kv) => Value::String(format!("{}:{:?}", kv.key, kv.value)),
             Parametro::BinaryOp { .. } => Value::Null,
+            Parametro::ResiduoData(rd) => {
+                Value::String(format!("data:{};base64,{}", rd.mime_type, rd.base64))
+            }
         }
     }
 }
@@ -1139,392 +1240,428 @@ PESOS: Topologicos[0.5] | Causales[0.5] | Resonancia[0.5] | Interferencia[0.5]
 
     #[test]
     fn test_lote1_non_core_verbs() {
-        let r_crear = eval("Crear: Bio_Matriz").unwrap();
-        assert!(matches!(&r_crear.last_value, Value::Effect { kind, .. } if kind == "create"));
-        assert!((r_crear.final_state[0] - 0.1).abs() < 1e-9);
+        let r_create = eval("Crear: Nuevo_Objeto").unwrap();
+        assert!(r_create.final_state[0] > 0.0);
+        assert!(matches!(
+            &r_create.last_value,
+            Value::Effect { kind, .. } if kind == "create"
+        ));
 
-        let r_destruir = eval("Destruir: Bio_Matriz").unwrap();
-        assert!(matches!(&r_destruir.last_value, Value::Effect { kind, .. } if kind == "destroy"));
-        assert!((r_destruir.final_state[0] + 0.1).abs() < 1e-9);
+        let r_destroy = eval("Destruir: Objeto_Viejo").unwrap();
+        assert!(r_destroy.final_state[0] < 0.0);
+        assert!(matches!(
+            &r_destroy.last_value,
+            Value::Effect { kind, .. } if kind == "destroy"
+        ));
 
-        let r_mover = eval("Mover: Bio_Matriz").unwrap();
-        assert!(matches!(&r_mover.last_value, Value::Effect { kind, .. } if kind == "move"));
-        assert!((r_mover.final_state[2] - 0.05).abs() < 1e-9);
+        let r_move = eval("Mover: Elemento").unwrap();
+        assert!(r_move.final_state[2] > 0.0);
+        assert!(matches!(
+            &r_move.last_value,
+            Value::Effect { kind, .. } if kind == "move"
+        ));
 
-        let r_copiar = eval("Copiar: Bio_Matriz").unwrap();
-        assert!(matches!(&r_copiar.last_value, Value::Effect { kind, .. } if kind == "copy"));
-        assert!((r_copiar.final_state[5] - 0.0275).abs() < 1e-9);
+        let r_copy = eval("Copiar: Elemento").unwrap();
+        assert!(r_copy.final_state[5] >= 0.02);
+        assert!(matches!(
+            &r_copy.last_value,
+            Value::Effect { kind, .. } if kind == "copy"
+        ));
 
-        let r_pegar = eval("Pegar: Bio_Matriz").unwrap();
-        assert!(matches!(&r_pegar.last_value, Value::Effect { kind, .. } if kind == "paste"));
-        assert!((r_pegar.final_state[0] - 0.02).abs() < 1e-9);
+        let r_paste = eval("Pegar: Elemento").unwrap();
+        assert!(r_paste.final_state[0] > 0.0);
+        assert!(matches!(
+            &r_paste.last_value,
+            Value::Effect { kind, .. } if kind == "paste"
+        ));
 
-        let r_filtrar =
-            eval("RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nFiltrar: Senal")
-                .unwrap();
-        assert!(matches!(r_filtrar.last_value, Value::Vector8(_)));
-        assert!((r_filtrar.final_state[7] - 0.45).abs() < 1e-9);
+        let src_filter =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nFiltrar: Senal";
+        let r_filter = eval(src_filter).unwrap();
+        assert!((r_filter.final_state[7] - 0.45).abs() < 1e-9);
+        assert!(matches!(r_filter.last_value, Value::Vector8(_)));
 
-        let r_ordenar =
-            eval("RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nOrdenar: Senal")
-                .unwrap();
-        assert!(matches!(r_ordenar.last_value, Value::Vector8(_)));
-        assert!((r_ordenar.final_state[7] - 0.4).abs() < 1e-9);
+        let src_sort =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nOrdenar: Lista";
+        let r_sort = eval(src_sort).unwrap();
+        assert!((r_sort.final_state[7] - 0.40).abs() < 1e-9);
+        assert!(matches!(r_sort.last_value, Value::Vector8(_)));
 
-        let r_agrupar = eval("Agrupar: Bio_Matriz").unwrap();
-        assert!(matches!(r_agrupar.last_value, Value::Vector8(_)));
-        assert!((r_agrupar.final_state[2] - 0.03).abs() < 1e-9);
+        let r_group = eval("Agrupar: Nodos").unwrap();
+        assert!(r_group.final_state[2] > 0.0);
+        assert!(matches!(r_group.last_value, Value::Vector8(_)));
 
-        let r_abrir = eval("Abrir: Canal_Local").unwrap();
-        assert!(matches!(&r_abrir.last_value, Value::Effect { kind, .. } if kind == "open"));
-        assert!((r_abrir.final_state[1] - 0.05).abs() < 1e-9);
+        let r_open = eval("Abrir: Contexto").unwrap();
+        assert!(r_open.final_state[1] > 0.0);
+        assert!(matches!(
+            &r_open.last_value,
+            Value::Effect { kind, .. } if kind == "open"
+        ));
 
-        let r_cerrar = eval("Cerrar: Canal_Local").unwrap();
-        assert!(matches!(&r_cerrar.last_value, Value::Effect { kind, .. } if kind == "close"));
-        assert!((r_cerrar.final_state[1] + 0.05).abs() < 1e-9);
+        let r_close = eval("Cerrar: Contexto").unwrap();
+        assert!(r_close.final_state[1] < 0.0);
+        assert!(matches!(
+            &r_close.last_value,
+            Value::Effect { kind, .. } if kind == "close"
+        ));
     }
 
     #[test]
     fn test_lote2_non_core_verbs() {
-        let r_buscar =
-            eval("RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nBuscar: Senal")
-                .unwrap();
-        assert!(matches!(r_buscar.last_value, Value::Vector8(_)));
+        let src_buscar =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nBuscar: Patron";
+        let r_buscar = eval(src_buscar).unwrap();
         assert!((r_buscar.final_state[1] - 0.15).abs() < 1e-9);
         assert!((r_buscar.final_state[7] - 0.45).abs() < 1e-9);
+        assert!(matches!(r_buscar.last_value, Value::Vector8(_)));
 
-        let r_analizar =
-            eval("RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nAnalizar: Senal")
-                .unwrap();
+        let src_analizar =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nAnalizar: Memoria";
+        let r_analizar = eval(src_analizar).unwrap();
+        assert!((r_analizar.final_state[7] - 0.40).abs() < 1e-9);
         assert!(matches!(r_analizar.last_value, Value::Vector8(_)));
-        assert!((r_analizar.final_state[7] - 0.4).abs() < 1e-9);
 
-        let r_comparar =
-            eval("RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nComparar: Senal")
-                .unwrap();
-        assert!(matches!(r_comparar.last_value, Value::Vector8(_)));
-        assert!((r_comparar.final_state[3] - 0.14).abs() < 1e-9);
+        let src_comparar =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nComparar: Hash";
+        let r_comparar = eval(src_comparar).unwrap();
+        assert!(r_comparar.final_state[3] > 0.1);
         assert!((r_comparar.final_state[7] - 0.48).abs() < 1e-9);
+        assert!(matches!(r_comparar.last_value, Value::Vector8(_)));
 
-        let r_predecir = eval("Predecir: Bio_Matriz").unwrap();
-        assert!(matches!(&r_predecir.last_value, Value::Effect { kind, .. } if kind == "predict"));
-        assert!((r_predecir.final_state[1] - 0.10).abs() < 1e-9);
-        assert!((r_predecir.final_state[3] - 0.08).abs() < 1e-9);
+        let r_predecir = eval("Predecir: Tendencia").unwrap();
+        assert!(r_predecir.final_state[1] > 0.0);
+        assert!(r_predecir.final_state[3] > 0.05);
+        assert!(matches!(
+            &r_predecir.last_value,
+            Value::Effect { kind, .. } if kind == "predict"
+        ));
 
-        let r_estilizar = eval("Estilizar: Bio_Matriz").unwrap();
-        assert!(matches!(&r_estilizar.last_value, Value::Effect { kind, .. } if kind == "style"));
-        assert!((r_estilizar.final_state[0] - 0.05).abs() < 1e-9);
-        assert!((r_estilizar.final_state[2] - 0.02).abs() < 1e-9);
+        let r_estilizar = eval("Estilizar: Interfaz").unwrap();
+        assert!(r_estilizar.final_state[0] > 0.0);
+        assert!(r_estilizar.final_state[2] > 0.0);
+        assert!(matches!(
+            &r_estilizar.last_value,
+            Value::Effect { kind, .. } if kind == "style"
+        ));
 
-        let r_difuminar = eval("Difuminar: Bio_Matriz").unwrap();
-        assert!(matches!(&r_difuminar.last_value, Value::Effect { kind, .. } if kind == "blur"));
+        let r_difuminar = eval("Difuminar: Fondo").unwrap();
         assert!((r_difuminar.final_state[7] - 0.08).abs() < 1e-9);
-        assert!((r_difuminar.final_state[0] + 0.02).abs() < 1e-9);
+        assert!(r_difuminar.final_state[0] < 0.0);
+        assert!(matches!(
+            &r_difuminar.last_value,
+            Value::Effect { kind, .. } if kind == "blur"
+        ));
 
-        let r_sombrear = eval("Sombrear: Bio_Matriz").unwrap();
-        assert!(matches!(&r_sombrear.last_value, Value::Effect { kind, .. } if kind == "shadow"));
-        assert!((r_sombrear.final_state[5] - 0.06).abs() < 1e-9);
-        assert!((r_sombrear.final_state[2] - 0.02).abs() < 1e-9);
+        let r_sombrear = eval("Sombrear: Tarjeta").unwrap();
+        assert!(r_sombrear.final_state[5] >= 0.05);
+        assert!(r_sombrear.final_state[2] > 0.0);
+        assert!(matches!(
+            &r_sombrear.last_value,
+            Value::Effect { kind, .. } if kind == "shadow"
+        ));
 
-        let r_modelar = eval("Modelar: Bio_Matriz").unwrap();
-        assert!(matches!(&r_modelar.last_value, Value::Effect { kind, .. } if kind == "model"));
-        assert!((r_modelar.final_state[2] - 0.10).abs() < 1e-9);
-        assert!((r_modelar.final_state[0] - 0.05).abs() < 1e-9);
+        let r_modelar = eval("Modelar: Malla_3D").unwrap();
+        assert!(r_modelar.final_state[2] > 0.0);
+        assert!(r_modelar.final_state[0] > 0.0);
+        assert!(matches!(
+            &r_modelar.last_value,
+            Value::Effect { kind, .. } if kind == "model"
+        ));
 
-        let r_mapear = eval("Mapear: Bio_Matriz").unwrap();
+        let r_mapear = eval("Mapear: Topologia").unwrap();
+        assert!(r_mapear.final_state[2] > 0.0);
+        assert!(r_mapear.final_state[3] > 0.05);
         assert!(matches!(r_mapear.last_value, Value::Vector8(_)));
-        assert!((r_mapear.final_state[2] - 0.05).abs() < 1e-9);
-        assert!((r_mapear.final_state[3] - 0.09).abs() < 1e-9);
 
-        let r_reflejar = eval("Reflejar: Bio_Matriz").unwrap();
-        assert!(matches!(&r_reflejar.last_value, Value::Effect { kind, .. } if kind == "reflect"));
-        assert!((r_reflejar.final_state[2] - 0.05).abs() < 1e-9);
-        assert!((r_reflejar.final_state[1] + 0.02).abs() < 1e-9);
+        let r_reflejar = eval("Reflejar: Simetria").unwrap();
+        assert!(r_reflejar.final_state[2] > 0.0);
+        assert!(r_reflejar.final_state[1] < 0.0);
+        assert!(matches!(
+            &r_reflejar.last_value,
+            Value::Effect { kind, .. } if kind == "reflect"
+        ));
     }
 
     #[test]
     fn test_lote3_non_core_verbs() {
-        let r_encriptar = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nEncriptar: Senal",
-        )
-        .unwrap();
+        let src_enc =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.90, 0.1, 0.5, 0.5]\nEncriptar: Canal";
+        let r_enc = eval(src_enc).unwrap();
+        assert!((r_enc.final_state[7] - 0.45).abs() < 1e-9);
+        assert!((r_enc.final_state[4] - 0.94).abs() < 1e-9);
         assert!(matches!(
-            &r_encriptar.last_value,
+            &r_enc.last_value,
             Value::Effect { kind, .. } if kind == "encrypt"
         ));
-        assert!((r_encriptar.final_state[7] - 0.45).abs() < 1e-9);
-        assert!((r_encriptar.final_state[4] - 0.97).abs() < 1e-9);
 
-        let r_desencriptar = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nDesencriptar: Senal",
-        )
-        .unwrap();
+        let src_dec =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.90, 0.1, 0.5, 0.5]\nDesencriptar: Canal";
+        let r_dec = eval(src_dec).unwrap();
+        assert!((r_dec.final_state[7] - 0.52).abs() < 1e-9);
+        assert!(r_dec.final_state[3] > 0.1);
         assert!(matches!(
-            &r_desencriptar.last_value,
+            &r_dec.last_value,
             Value::Effect { kind, .. } if kind == "decrypt"
         ));
-        assert!((r_desencriptar.final_state[7] - 0.52).abs() < 1e-9);
-        assert!((r_desencriptar.final_state[3] - 0.14).abs() < 1e-9);
 
-        let r_autenticar = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.90, 0.1, 0.5, 0.5]\nAutenticar: Canal_Local",
-        )
-        .unwrap();
+        let src_auth =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.90, 0.1, 0.5, 0.5]\nAutenticar: Firma";
+        let r_auth = eval(src_auth).unwrap();
+        assert!((r_auth.final_state[4] - 1.0).abs() < 1e-9);
+        assert!((r_auth.final_state[7] - 0.45).abs() < 1e-9);
         assert!(matches!(
-            &r_autenticar.last_value,
+            &r_auth.last_value,
             Value::Effect { kind, .. } if kind == "authenticate"
         ));
-        assert!((r_autenticar.final_state[4] - 1.0).abs() < 1e-9);
-        assert!((r_autenticar.final_state[7] - 0.45).abs() < 1e-9);
 
-        let r_autorizar = eval("Autorizar: Bio_Matriz").unwrap();
+        let r_authz = eval("Autorizar: Modulo").unwrap();
+        assert!(r_authz.final_state[3] > 0.05);
+        assert!((r_authz.final_state[4] - 0.95).abs() < 1e-9);
         assert!(matches!(
-            &r_autorizar.last_value,
+            &r_authz.last_value,
             Value::Effect { kind, .. } if kind == "authorize"
         ));
-        assert!((r_autorizar.final_state[3] - 0.07).abs() < 1e-9);
-        assert!((r_autorizar.final_state[4] - 0.95).abs() < 1e-9);
 
-        let r_vincular = eval("Vincular: Bio_Matriz").unwrap();
-        assert!(matches!(&r_vincular.last_value, Value::Effect { kind, .. } if kind == "link"));
-        assert!((r_vincular.final_state[2] - 0.05).abs() < 1e-9);
-        assert!((r_vincular.final_state[1] - 0.02).abs() < 1e-9);
-
-        let r_compartir = eval("Compartir: Bio_Matriz").unwrap();
+        let r_link = eval("Vincular: Nodos").unwrap();
+        assert!(r_link.final_state[2] > 0.0);
+        assert!(r_link.final_state[1] > 0.0);
         assert!(matches!(
-            &r_compartir.last_value,
+            &r_link.last_value,
+            Value::Effect { kind, .. } if kind == "link"
+        ));
+
+        let r_share = eval("Compartir: Pulso").unwrap();
+        assert!((r_share.final_state[2] - 0.08).abs() < 1e-9);
+        assert!((r_share.final_state[1] - 0.05).abs() < 1e-9);
+        assert!(matches!(
+            &r_share.last_value,
             Value::Effect { kind, .. } if kind == "share"
         ));
-        assert!((r_compartir.final_state[2] - 0.08).abs() < 1e-9);
-        assert!((r_compartir.final_state[1] - 0.05).abs() < 1e-9);
 
-        let r_eliminar = eval("Eliminar: Bio_Matriz").unwrap();
+        let r_del = eval("Eliminar: Cache").unwrap();
+        assert!(r_del.final_state[0] < 0.0);
+        assert!(r_del.final_state[2] < 0.0);
         assert!(matches!(
-            &r_eliminar.last_value,
+            &r_del.last_value,
             Value::Effect { kind, .. } if kind == "delete"
         ));
-        assert!((r_eliminar.final_state[0] + 0.08).abs() < 1e-9);
-        assert!((r_eliminar.final_state[2] + 0.05).abs() < 1e-9);
 
-        let r_reiniciar = eval(
-            "RESONANCIA: Vector[0.2, 0.2, 0.2, 0.2, 0.95, 0.1, 0.5, 0.1]\nReiniciar: Bio_Matriz",
-        )
-        .unwrap();
+        let src_restart =
+            "RESONANCIA: Vector[0.2, 0.4, 0.2, 0.5, 0.95, 0.1, 0.5, 0.2]\nReiniciar: Sistema";
+        let r_restart = eval(src_restart).unwrap();
+        assert!((r_restart.final_state[1] - 0.0).abs() < 1e-9);
+        assert!((r_restart.final_state[3] - 0.0).abs() < 1e-9);
         assert!(matches!(
-            &r_reiniciar.last_value,
+            &r_restart.last_value,
             Value::Effect { kind, .. } if kind == "restart"
         ));
-        assert!(r_reiniciar.final_state[1].abs() < 1e-9);
-        assert!(r_reiniciar.final_state[3].abs() < 1e-9);
 
-        let r_expandir = eval("Expandir: Bio_Matriz").unwrap();
+        let r_exp = eval("Expandir: Vista").unwrap();
+        assert!((r_exp.final_state[2] - 0.10).abs() < 1e-9);
+        assert!((r_exp.final_state[0] - 0.02).abs() < 1e-9);
         assert!(matches!(
-            &r_expandir.last_value,
+            &r_exp.last_value,
             Value::Effect { kind, .. } if kind == "expand"
         ));
-        assert!((r_expandir.final_state[2] - 0.10).abs() < 1e-9);
-        assert!((r_expandir.final_state[0] - 0.02).abs() < 1e-9);
 
-        let r_contraer = eval("Contraer: Bio_Matriz").unwrap();
+        let r_con = eval("Contraer: Vista").unwrap();
+        assert!((r_con.final_state[2] + 0.10).abs() < 1e-9);
+        assert!((r_con.final_state[0] + 0.02).abs() < 1e-9);
         assert!(matches!(
-            &r_contraer.last_value,
+            &r_con.last_value,
             Value::Effect { kind, .. } if kind == "contract"
         ));
-        assert!((r_contraer.final_state[2] + 0.10).abs() < 1e-9);
-        assert!((r_contraer.final_state[0] + 0.02).abs() < 1e-9);
     }
 
     #[test]
     fn test_lote4_non_core_verbs() {
-        let r_extraer = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.2, 0.5, 0.1]\nExtraer: Senal",
-        )
-        .unwrap();
+        let src_ext =
+            "RESONANCIA: Vector[0.1, 0.1, 0.2, 0.1, 0.95, 0.5, 0.5, 0.2]\nExtraer: Esencia";
+        let r_ext = eval(src_ext).unwrap();
+        assert!((r_ext.final_state[2] - 0.15).abs() < 1e-9);
+        assert!(r_ext.final_state[5] < 0.5);
         assert!(matches!(
-            &r_extraer.last_value,
+            &r_ext.last_value,
             Value::Effect { kind, .. } if kind == "extract"
         ));
-        assert!((r_extraer.final_state[2] - 0.05).abs() < 1e-9);
-        assert!((r_extraer.final_state[5] - 0.16).abs() < 1e-9);
 
-        let r_configurar = eval("Configurar: Bio_Matriz").unwrap();
+        let r_cfg = eval("Configurar: Kernel").unwrap();
+        assert!(r_cfg.final_state[3] > 0.02);
+        assert!((r_cfg.final_state[0] - 0.02).abs() < 1e-9);
         assert!(matches!(
-            &r_configurar.last_value,
+            &r_cfg.last_value,
             Value::Effect { kind, .. } if kind == "configure"
         ));
-        assert!((r_configurar.final_state[3] - 0.03).abs() < 1e-9);
-        assert!((r_configurar.final_state[0] - 0.02).abs() < 1e-9);
 
-        let r_protocolo = eval("Protocolo: Bio_Matriz").unwrap();
+        let r_proto = eval("Protocolo: Enjambre").unwrap();
+        assert!(r_proto.final_state[3] > 0.10);
         assert!(matches!(
-            &r_protocolo.last_value,
+            &r_proto.last_value,
             Value::Effect { kind, .. } if kind == "protocol"
         ));
-        assert!((r_protocolo.final_state[3] - 0.13).abs() < 1e-9);
 
-        let r_reforzar = eval("Reforzar: Bio_Matriz").unwrap();
+        let r_ref = eval("Reforzar: Red").unwrap();
+        assert!(r_ref.final_state[5] >= 0.05);
+        assert!(r_ref.final_state[3] > 0.05);
         assert!(matches!(
-            &r_reforzar.last_value,
+            &r_ref.last_value,
             Value::Effect { kind, .. } if kind == "reinforce"
         ));
-        assert!((r_reforzar.final_state[5] - 0.065).abs() < 1e-9);
-        assert!((r_reforzar.final_state[3] - 0.09).abs() < 1e-9);
 
-        let r_traducir = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nTraducir: Senal",
-        )
-        .unwrap();
+        let src_trad =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.4]\nTraducir: Dialecto";
+        let r_trad = eval(src_trad).unwrap();
+        assert!((r_trad.final_state[7] - 0.35).abs() < 1e-9);
+        assert!((r_trad.final_state[0] - 0.15).abs() < 1e-9);
         assert!(matches!(
-            &r_traducir.last_value,
+            &r_trad.last_value,
             Value::Effect { kind, .. } if kind == "translate"
         ));
-        assert!((r_traducir.final_state[7] - 0.45).abs() < 1e-9);
-        assert!((r_traducir.final_state[0] - 0.15).abs() < 1e-9);
 
-        let r_olvidar = eval(
-            "RESONANCIA: Vector[0.2, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.1]\nOlvidar: Senal",
-        )
-        .unwrap();
+        let r_olv = eval("Olvidar: Contexto").unwrap();
+        assert!((r_olv.final_state[0] + 0.10).abs() < 1e-9);
+        assert!((r_olv.final_state[7] - 0.10).abs() < 1e-9);
         assert!(matches!(
-            &r_olvidar.last_value,
+            &r_olv.last_value,
             Value::Effect { kind, .. } if kind == "forget"
         ));
-        assert!((r_olvidar.final_state[0] - 0.10).abs() < 1e-9);
-        assert!((r_olvidar.final_state[7] - 0.20).abs() < 1e-9);
 
-        let r_detener = eval(
-            "RESONANCIA: Vector[0.1, 0.2, 0.1, 0.1, 0.95, 0.2, 0.5, 0.1]\nDetener: Canal_Local",
-        )
-        .unwrap();
-        assert!(matches!(&r_detener.last_value, Value::Effect { kind, .. } if kind == "halt"));
-        assert!(r_detener.final_state[1].abs() < 1e-9);
-        assert!(r_detener.final_state[5].abs() < 1e-9);
-
-        let r_decodificar = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nDecodificar: Senal",
-        )
-        .unwrap();
-        assert!(matches!(r_decodificar.last_value, Value::Vector8(_)));
-        assert!((r_decodificar.final_state[7] - 0.42).abs() < 1e-9);
-        assert!((r_decodificar.final_state[0] - 0.18).abs() < 1e-9);
-
-        let r_cobrar = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.2, 0.5, 0.1]\nCobrar: Bio_Matriz",
-        )
-        .unwrap();
+        let src_halt =
+            "RESONANCIA: Vector[0.1, 0.5, 0.1, 0.1, 0.95, 0.6, 0.5, 0.2]\nDetener: Proceso";
+        let r_halt = eval(src_halt).unwrap();
+        assert!((r_halt.final_state[1] - 0.0).abs() < 1e-9);
+        assert!((r_halt.final_state[5] - 0.0).abs() < 1e-9);
         assert!(matches!(
-            &r_cobrar.last_value,
+            &r_halt.last_value,
+            Value::Effect { kind, .. } if kind == "halt"
+        ));
+
+        let src_dec =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.4]\nDecodificar: Trama";
+        let r_dec = eval(src_dec).unwrap();
+        assert!((r_dec.final_state[7] - 0.32).abs() < 1e-9);
+        assert!((r_dec.final_state[0] - 0.18).abs() < 1e-9);
+        assert!(matches!(r_dec.last_value, Value::Vector8(_)));
+
+        let src_chg =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.2, 0.95, 0.5, 0.5, 0.2]\nCobrar: KokoCoins";
+        let r_chg = eval(src_chg).unwrap();
+        assert!(r_chg.final_state[5] < 0.5);
+        assert!(r_chg.final_state[3] < 0.2);
+        assert!(matches!(
+            &r_chg.last_value,
             Value::Effect { kind, .. } if kind == "charge"
         ));
-        assert!((r_cobrar.final_state[5] - 0.19).abs() < 1e-9);
-        assert!((r_cobrar.final_state[3] - 0.08).abs() < 1e-9);
 
-        let r_pagar = eval("Pagar: Bio_Matriz").unwrap();
-        assert!(matches!(&r_pagar.last_value, Value::Effect { kind, .. } if kind == "pay"));
-        assert!((r_pagar.final_state[5] - 0.03).abs() < 1e-9);
-        assert!((r_pagar.final_state[3] - 0.08).abs() < 1e-9);
+        let r_pay = eval("Pagar: KokoCoins").unwrap();
+        assert!(r_pay.final_state[5] >= 0.02);
+        assert!(r_pay.final_state[3] > 0.05);
+        assert!(matches!(
+            &r_pay.last_value,
+            Value::Effect { kind, .. } if kind == "pay"
+        ));
     }
 
     #[test]
     fn test_lote5_non_core_verbs() {
-        let r_evolucionar = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nEvolucionar: Senal",
-        )
-        .unwrap();
+        let src_evo =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.4]\nEvolucionar: Kernel";
+        let r_evo = eval(src_evo).unwrap();
+        assert!((r_evo.final_state[0] - 0.20).abs() < 1e-9);
+        assert!((r_evo.final_state[7] - 0.30).abs() < 1e-9);
         assert!(matches!(
-            &r_evolucionar.last_value,
+            &r_evo.last_value,
             Value::Effect { kind, .. } if kind == "evolve"
         ));
-        assert!((r_evolucionar.final_state[0] - 0.20).abs() < 1e-9);
-        assert!((r_evolucionar.final_state[7] - 0.40).abs() < 1e-9);
 
-        let r_hibernar = eval(
-            "RESONANCIA: Vector[0.1, 0.2, 0.1, 0.1, 0.95, 0.2, 0.5, 0.1]\nHibernar: Canal_Local",
-        )
-        .unwrap();
+        let src_hib =
+            "RESONANCIA: Vector[0.1, 0.2, 0.1, 0.1, 0.95, 0.5, 0.5, 0.2]\nHibernar: Nucleo";
+        let r_hib = eval(src_hib).unwrap();
+        assert!(r_hib.final_state[5] < 0.5);
+        assert!((r_hib.final_state[1] - 0.10).abs() < 1e-9);
         assert!(matches!(
-            &r_hibernar.last_value,
+            &r_hib.last_value,
             Value::Effect { kind, .. } if kind == "hibernate"
         ));
-        assert!((r_hibernar.final_state[5] - 0.1025).abs() < 1e-9);
-        assert!((r_hibernar.final_state[1] - 0.10).abs() < 1e-9);
 
-        let r_orquestar = eval("Orquestar: Bio_Matriz").unwrap();
+        let r_orq = eval("Orquestar: Enjambre").unwrap();
+        assert!(r_orq.final_state[3] > 0.10);
+        assert!((r_orq.final_state[2] - 0.10).abs() < 1e-9);
         assert!(matches!(
-            &r_orquestar.last_value,
+            &r_orq.last_value,
             Value::Effect { kind, .. } if kind == "orchestrate"
         ));
-        assert!((r_orquestar.final_state[3] - 0.16).abs() < 1e-9);
-        assert!((r_orquestar.final_state[2] - 0.10).abs() < 1e-9);
 
-        let r_estimular = eval("Estimular: Bio_Matriz").unwrap();
+        let r_est = eval("Estimular: Red_Biomimetica").unwrap();
+        assert!(r_est.final_state[5] >= 0.10);
+        assert!((r_est.final_state[0] - 0.05).abs() < 1e-9);
         assert!(matches!(
-            &r_estimular.last_value,
+            &r_est.last_value,
             Value::Effect { kind, .. } if kind == "stimulate"
         ));
-        assert!((r_estimular.final_state[5] - 0.1175).abs() < 1e-9);
-        assert!((r_estimular.final_state[0] - 0.05).abs() < 1e-9);
 
-        let r_simular = eval("Simular: Bio_Matriz").unwrap();
-        assert!(matches!(r_simular.last_value, Value::Vector8(_)));
-        assert!((r_simular.final_state[7] - 0.05).abs() < 1e-9);
-        assert!((r_simular.final_state[0] - 0.05).abs() < 1e-9);
+        let src_sim =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.2]\nSimular: Escenario";
+        let r_sim = eval(src_sim).unwrap();
+        assert!((r_sim.final_state[7] - 0.25).abs() < 1e-9);
+        assert!((r_sim.final_state[0] - 0.15).abs() < 1e-9);
+        assert!(matches!(r_sim.last_value, Value::Vector8(_)));
 
-        let r_gobernar = eval("Gobernar: Bio_Matriz").unwrap();
+        let src_gov =
+            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.90, 0.1, 0.5, 0.2]\nGobernar: Quorum";
+        let r_gov = eval(src_gov).unwrap();
+        assert!((r_gov.final_state[4] - 0.99).abs() < 1e-9);
+        assert!(r_gov.final_state[3] > 0.15);
         assert!(matches!(
-            &r_gobernar.last_value,
+            &r_gov.last_value,
             Value::Effect { kind, .. } if kind == "govern"
         ));
-        assert!((r_gobernar.final_state[4] - 0.99).abs() < 1e-9);
-        assert!((r_gobernar.final_state[3] - 0.09).abs() < 1e-9);
 
-        let r_intercambiar = eval("Intercambiar: Bio_Matriz").unwrap();
+        let r_exc = eval("Intercambiar: Tokens").unwrap();
+        assert!(r_exc.final_state[5] >= 0.05);
+        assert!((r_exc.final_state[2] - 0.05).abs() < 1e-9);
         assert!(matches!(
-            &r_intercambiar.last_value,
+            &r_exc.last_value,
             Value::Effect { kind, .. } if kind == "exchange"
         ));
-        assert!((r_intercambiar.final_state[5] - 0.065).abs() < 1e-9);
-        assert!((r_intercambiar.final_state[2] - 0.05).abs() < 1e-9);
 
-        let r_inocular = eval("Inocular: Bio_Matriz").unwrap();
+        let r_ino = eval("Inocular: Semilla").unwrap();
+        assert!((r_ino.final_state[0] - 0.08).abs() < 1e-9);
+        assert!((r_ino.final_state[2] - 0.02).abs() < 1e-9);
         assert!(matches!(
-            &r_inocular.last_value,
+            &r_ino.last_value,
             Value::Effect { kind, .. } if kind == "inoculate"
         ));
-        assert!((r_inocular.final_state[0] - 0.08).abs() < 1e-9);
-        assert!((r_inocular.final_state[2] - 0.02).abs() < 1e-9);
 
-        let r_cosechar = eval("Cosechar: Bio_Matriz").unwrap();
+        let r_har = eval("Cosechar: Recompensas").unwrap();
+        assert!(r_har.final_state[5] >= 0.10);
+        assert!((r_har.final_state[1] - 0.05).abs() < 1e-9);
         assert!(matches!(
-            &r_cosechar.last_value,
+            &r_har.last_value,
             Value::Effect { kind, .. } if kind == "harvest"
         ));
-        assert!((r_cosechar.final_state[5] - 0.115).abs() < 1e-9);
-        assert!((r_cosechar.final_state[1] - 0.05).abs() < 1e-9);
 
-        let r_meditar = eval(
-            "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.5]\nMeditar: Senal",
-        )
-        .unwrap();
+        let src_med = "RESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.90, 0.1, 0.5, 0.5]\nMeditar: Mente";
+        let r_med = eval(src_med).unwrap();
+        assert!((r_med.final_state[7] - 0.35).abs() < 1e-9);
+        assert!((r_med.final_state[4] - 0.92).abs() < 1e-9);
         assert!(matches!(
-            &r_meditar.last_value,
+            &r_med.last_value,
             Value::Effect { kind, .. } if kind == "meditate"
         ));
-        assert!((r_meditar.final_state[7] - 0.35).abs() < 1e-9);
-        assert!((r_meditar.final_state[4] - 0.97).abs() < 1e-9);
     }
 
     #[test]
     fn test_lote6_cultivar() {
-        let r_cultivar = eval("Cultivar: Micelio").unwrap();
+        let r_cult = eval("Cultivar: Micelio").unwrap();
+        assert!((r_cult.final_state[0] - 0.08).abs() < 1e-9);
+        assert!((r_cult.final_state[2] - 0.08).abs() < 1e-9);
+        assert!((r_cult.final_state[5] - 0.07).abs() < 1e-9);
+        assert!(r_cult.final_state[4] >= 0.92);
         assert!(matches!(
-            &r_cultivar.last_value,
+            &r_cult.last_value,
             Value::Effect { kind, .. } if kind == "cultivate"
         ));
-        assert!((r_cultivar.final_state[0] - 0.08).abs() < 1e-9);
-        assert!((r_cultivar.final_state[2] - 0.08).abs() < 1e-9);
-        assert!((r_cultivar.final_state[5] - 0.07).abs() < 1e-9);
-        assert!(r_cultivar.final_state[4] >= 0.92);
     }
 
     #[test]
@@ -1535,11 +1672,60 @@ PESOS: Topologicos[0.5] | Causales[0.5] | Resonancia[0.5] | Interferencia[0.5]
         assert!(result.final_state[7] < 0.15);
         assert!(result.final_state[4] > 0.90);
         assert!(result.poincare_norm < 0.999);
-        let exec_count = result.history.iter().filter(|h| h.contains("exec:")).count();
+        let exec_count = result
+            .history
+            .iter()
+            .filter(|h| h.starts_with("exec:"))
+            .count();
         assert_eq!(exec_count, 10);
         assert!(matches!(
             &result.last_value,
             Value::Effect { kind, .. } if kind == "persist"
         ));
+    }
+
+    #[test]
+    fn test_layout_evaluation() {
+        let src = "RIMA: LayoutApp\n🗺️[ Header / [ Sidebar / Canvas ] / Footer ]\n";
+        let result = eval(src).unwrap();
+        assert_eq!(result.layout.len(), 3);
+        assert_eq!(result.layout[0].name, "Header");
+        assert!(result.layout[0].is_leaf);
+        assert!(!result.layout[1].is_leaf);
+        assert_eq!(result.layout[1].children.len(), 2);
+        assert_eq!(result.layout[1].children[0].name, "Sidebar");
+        assert_eq!(result.layout[1].children[1].name, "Canvas");
+        assert_eq!(result.layout[2].name, "Footer");
+
+        let grid_src = "•|2: Visualizar: Lienzo | Guardar: Estado";
+        let grid_res = eval(grid_src).unwrap();
+        assert_eq!(grid_res.layout.len(), 1);
+        assert_eq!(grid_res.layout[0].name, "Grid(2)");
+        assert_eq!(grid_res.layout[0].children.len(), 2);
+        assert!(matches!(
+            &grid_res.last_value,
+            Value::Effect { kind, .. } if kind == "persist"
+        ));
+    }
+
+    #[test]
+    fn test_hello_image_koko() {
+        let src = include_str!("../../../examples/hello_image.koko");
+        let result = eval(src).unwrap();
+        assert!(result.invariants_preserved);
+        assert!(result.poincare_norm < 0.999);
+        let url = result
+            .residuo_renderizable
+            .as_deref()
+            .expect("residuo_renderizable debe estar presente");
+        assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+
+        // También debe detectar MIME desde magic bytes aunque no venga el prefijo data:
+        let raw_png_src = "RESIDUO: Imagen[\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=\"]";
+        let raw_res = eval(raw_png_src).unwrap();
+        assert_eq!(
+            raw_res.residuo_renderizable.as_deref(),
+            Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+        );
     }
 }

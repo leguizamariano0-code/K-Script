@@ -64,6 +64,10 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         None => "null".to_string(),
     };
     let layout_json = layout_sections_to_json(&res.layout);
+    let residuo_json = match &res.residuo_renderizable {
+        Some(url) => json_string(url),
+        None => "null".to_string(),
+    };
     let last_value_json = value_to_json(&res.last_value);
     let history_json = res
         .history
@@ -75,7 +79,7 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
     format!(
         "{{\"ok\":true,\"rimaName\":{},\"version\":{},\"finalState\":[{}],\
 \"poincareNorm\":{},\"invariantsPreserved\":{},\"topology\":{},\
-\"weights\":{},\"layout\":[{}],\"lastValue\":{},\"history\":[{}]}}",
+\"weights\":{},\"layout\":[{}],\"residuo_renderizable\":{},\"lastValue\":{},\"history\":[{}]}}",
         json_string(name),
         json_string(version_str),
         state_json,
@@ -84,6 +88,7 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         topology_json,
         weights_json,
         layout_json,
+        residuo_json,
         last_value_json,
         history_json,
     )
@@ -168,6 +173,9 @@ fn param_to_json(param: &Parametro) -> String {
             format!("{{{}:{}}}", json_string(&kv.key), param_to_json(&kv.value))
         }
         Parametro::BinaryOp { .. } => "null".to_string(),
+        Parametro::ResiduoData(rd) => {
+            json_string(&format!("data:{};base64,{}", rd.mime_type, rd.base64))
+        }
     }
 }
 
@@ -236,5 +244,14 @@ Cultivar: Micelio
     fn test_wasm_json_string_escaping() {
         let escaped = json_string("hola \"mundo\"\n\\test");
         assert_eq!(escaped, "\"hola \\\"mundo\\\"\\n\\\\test\"");
+    }
+
+    #[test]
+    fn test_wasm_eval_hello_image_residuo() {
+        let src = include_str!("../../examples/hello_image.koko");
+        let json = evaluate_koko_json(src);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"rimaName\":\"HelloImage_Capa4\""));
+        assert!(json.contains("\"residuo_renderizable\":\"data:image/png;base64,iVBORw0KGgo"));
     }
 }

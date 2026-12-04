@@ -1,0 +1,15 @@
+RIMA: HelloImage_Capa4
+
+VERSION: "2.0.0-capa4";
+AUTOR: "Mariano_Leguiza";
+
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+
+TOPOLOGICOS: Nombre["Residuo Interferencial 8D"] | Genero[Multimedia_Capa4];
+
+RESONANCIA: Vector[0.3500, 0.1500, 0.4500, 0.2000, 0.9500, 0.1500, 0.5280, 0.0800];
+
+RESIDUO: Tipo["image"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="];
+
+PESOS: Topologicos[0.20] | Causales[0.00] | Resonancia[0.50] | Interferencia[0.30];

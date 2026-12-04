@@ -12,7 +12,7 @@ import type {
   Vector8,
   LayoutSection,
 } from './ast';
-import { validateWeightsSum } from './ast';
+import { parseResiduoData, sniffImageMime, validateWeightsSum } from './ast';
 import { KSCRIPT_VERBS } from './dictionary';
 
 // ============================================================================
@@ -96,7 +96,14 @@ export class EvalError extends Error {
 // CONTEXTO DE EJECUCIÓN
 // ============================================================================
 
-export type LayoutTree = LayoutSection[];
+export type LayoutTree =
+  | { kind: 'Map'; sections: LayoutSection[] }
+  | {
+      kind: 'Grid';
+      orientation: 'Vertical' | 'Horizontal' | 'WithColumns';
+      columns?: number;
+      cells: Array<{ label: string; value: Value; weight?: number }>;
+    };
 
 export interface ExecutionContext {
   state: Vector8;
@@ -104,8 +111,10 @@ export interface ExecutionContext {
   frequencies: number[];
   weights?: WeightsBlock;
   topology: Map<string, Parametro>;
-  layout: LayoutTree;
   variables: Map<string, Value>;
+  layout: LayoutSection[];
+  layoutTrees: LayoutTree[];
+  residuoRenderizable?: string;
   lastResult: Value;
   history: string[];
 }
@@ -118,8 +127,10 @@ export function createContext(): ExecutionContext {
     frequencies: [0.174, 0.285, 0.396, 0.417, 0.432, 0.528, 0.639, 0.741, 0.852, 0.963],
     weights: undefined,
     topology: new Map(),
-    layout: [],
     variables: new Map(),
+    layout: [],
+    layoutTrees: [],
+    residuoRenderizable: undefined,
     lastResult: { kind: 'Null' },
     history: [],
   };
@@ -135,7 +146,9 @@ export interface EvaluationResult {
   invariantsPreserved: boolean;
   topology: Map<string, Parametro>;
   weights?: WeightsBlock;
-  layout?: LayoutTree;
+  layout?: LayoutSection[];
+  layoutTrees?: LayoutTree[];
+  residuo_renderizable?: string;
   lastValue: Value;
   history: string[];
 }
@@ -214,6 +227,11 @@ function paramToValue(p: Parametro): Value {
       };
     case 'BinaryOp':
       return { kind: 'Null' };
+    case 'ResiduoData':
+      return {
+        kind: 'String',
+        value: `data:${p.value.mimeType};base64,${p.value.base64}`,
+      };
   }
 }
 
@@ -233,7 +251,17 @@ function paramValueToString(p: Parametro): string {
       return `${p.value.key}:${paramValueToString(p.value.value)}`;
     case 'BinaryOp':
       return '(expr)';
+    case 'ResiduoData':
+      return `data:${p.value.mimeType};base64,${p.value.base64}`;
   }
+}
+
+function cloneLayoutSections(sections: LayoutSection[]): LayoutSection[] {
+  return sections.map((s) => ({
+    name: s.name,
+    isLeaf: s.isLeaf,
+    children: cloneLayoutSections(s.children),
+  }));
 }
 
 // ============================================================================
@@ -275,7 +303,9 @@ export class Evaluator {
       invariantsPreserved: true,
       topology: ctx.topology,
       weights: ctx.weights,
-      layout: ctx.layout,
+      ...(ctx.layout.length > 0 ? { layout: ctx.layout } : {}),
+      ...(ctx.layoutTrees.length > 0 ? { layoutTrees: ctx.layoutTrees } : {}),
+      ...(ctx.residuoRenderizable ? { residuo_renderizable: ctx.residuoRenderizable } : {}),
       lastValue: ctx.lastResult,
       history: ctx.history,
     };
@@ -364,12 +394,63 @@ export class Evaluator {
         return;
 
       // ---- Capa 4 ----
-      case 'Residue':
+      case 'Residue': {
+        let declaredTipo: string | undefined;
+        let declaredMime: string | undefined;
+
+        for (const p of node.params) {
+          const kl = p.key.toLowerCase();
+          if ((kl === 'tipo' || kl === 'type') && (p.value.kind === 'String' || p.value.kind === 'Identifier')) {
+            declaredTipo = p.value.value.toLowerCase();
+          } else if (
+            (kl === 'mime' || kl === 'mimetype' || kl === 'formato') &&
+            (p.value.kind === 'String' || p.value.kind === 'Identifier')
+          ) {
+            declaredMime = p.value.value;
+          }
+        }
+
         for (const p of node.params) {
           ctx.variables.set(`residue_${p.key}`, paramToValue(p.value));
+          const kl = p.key.toLowerCase();
+          const rd =
+            p.value.kind === 'ResiduoData'
+              ? p.value.value
+              : p.value.kind === 'String' &&
+                  declaredTipo &&
+                  (declaredTipo === 'image' || declaredTipo.startsWith('image/'))
+                ? parseResiduoData(p.value.value, declaredMime ?? 'image')
+                : null;
+
+          if (rd && rd.bytes.length > 0) {
+            const isImageHint =
+              (declaredTipo !== undefined &&
+                (declaredTipo === 'image' ||
+                  declaredTipo === 'imagen' ||
+                  declaredTipo === 'foto' ||
+                  declaredTipo.startsWith('image/'))) ||
+              kl === 'imagen' ||
+              kl === 'image' ||
+              kl === 'foto' ||
+              rd.mimeType.startsWith('image/') ||
+              sniffImageMime(rd.bytes) !== null;
+
+            if (isImageHint) {
+              const finalMime =
+                declaredMime ??
+                (rd.mimeType.startsWith('image/')
+                  ? rd.mimeType
+                  : sniffImageMime(rd.bytes) ?? 'image/png');
+              ctx.residuoRenderizable = `data:${finalMime};base64,${rd.base64}`;
+              ctx.history.push(
+                `residue decoded image: ${finalMime} (${rd.bytes.length} bytes)`
+              );
+            }
+          }
         }
         ctx.history.push(`residue: ${node.params.length} params`);
         return;
+      }
 
       // ---- Pesos ----
       case 'Weights': {
@@ -396,14 +477,61 @@ export class Evaluator {
         }
         return;
 
-      case 'Layout':
-        ctx.history.push('layout registrado (no ejecutado en MVP)');
+      case 'Layout': {
+        const resolvedCells: Array<{ label: string; value: Value; weight?: number }> = [];
+        const sectionChildren: LayoutSection[] = [];
+        for (const cell of node.layout.cells) {
+          Evaluator.executeStatement(ctx, cell.content);
+          const cellLabel =
+            cell.content.node.kind === 'Command'
+              ? `${cell.content.node.command.verb.rawName}:${cell.content.node.command.subject.rawName}`
+              : cell.content.node.kind;
+          resolvedCells.push({
+            label: cellLabel,
+            value: ctx.lastResult,
+            ...(cell.weight !== undefined ? { weight: cell.weight } : {}),
+          });
+          sectionChildren.push({ name: cellLabel, children: [], isLeaf: true });
+        }
+        const tree: LayoutTree =
+          node.layout.kind === 'WithColumns'
+            ? {
+                kind: 'Grid',
+                orientation: 'WithColumns',
+                columns: node.layout.n,
+                cells: resolvedCells,
+              }
+            : {
+                kind: 'Grid',
+                orientation: node.layout.kind,
+                cells: resolvedCells,
+              };
+        ctx.layoutTrees.push(tree);
+        const groupName =
+          node.layout.kind === 'WithColumns'
+            ? `Grid(${node.layout.n})`
+            : node.layout.kind;
+        ctx.layout.push({
+          name: groupName,
+          children: sectionChildren,
+          isLeaf: false,
+        });
+        ctx.history.push(
+          `layout ${node.layout.kind} ejecutado (${resolvedCells.length} celdas)`
+        );
         return;
+      }
 
-      case 'LayoutMap':
-        ctx.layout = [...node.map.sections];
-        ctx.history.push(`layout map: ${node.map.sections.length} secciones`);
+      case 'LayoutMap': {
+        const resolved = cloneLayoutSections(node.map.sections);
+        for (const section of resolved) {
+          ctx.layout.push(section);
+        }
+        ctx.layoutTrees.push({ kind: 'Map', sections: resolved });
+        const summary = resolved.map((s) => s.name).join(' / ');
+        ctx.history.push(`layout map ejecutado: [${summary}]`);
         return;
+      }
 
       case 'Comment':
         return;
@@ -513,7 +641,13 @@ export class Evaluator {
         value = { kind: 'Vector8', value: [...ctx.state] as Vector8 };
         break;
 
-      // Lote 1: 10 verbos no-core
+      case 'ejecutar':
+      case 'iterar':
+      case 'esperar':
+        value = { kind: 'Bool', value: true };
+        break;
+
+      // --- Lote 1: Verbos No-Core (Manipulación de Sistema y Memoria) ---
       case 'crear':
         ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] + 0.1));
         projectOntoDisk(ctx.state);
@@ -590,7 +724,7 @@ export class Evaluator {
         };
         break;
 
-      // Lote 2: 10 verbos no-core
+      // --- Lote 2: Verbos No-Core (Cognitivos y Creativos) ---
       case 'buscar':
         ctx.state[1] = Math.max(-0.999, Math.min(0.999, ctx.state[1] + 0.05));
         ctx.state[7] = clamp01(ctx.state[7] - 0.05);
@@ -598,7 +732,7 @@ export class Evaluator {
         value = { kind: 'Vector8', value: [...ctx.state] as Vector8 };
         break;
       case 'analizar':
-        ctx.state[7] = clamp01(ctx.state[7] - 0.1);
+        ctx.state[7] = clamp01(ctx.state[7] - 0.10);
         value = { kind: 'Vector8', value: [...ctx.state] as Vector8 };
         break;
       case 'comparar':
@@ -608,7 +742,7 @@ export class Evaluator {
         value = { kind: 'Vector8', value: [...ctx.state] as Vector8 };
         break;
       case 'predecir':
-        ctx.state[1] = Math.max(-0.999, Math.min(0.999, ctx.state[1] + 0.1));
+        ctx.state[1] = Math.max(-0.999, Math.min(0.999, ctx.state[1] + 0.10));
         ctx.state[3] = Math.max(-0.999, Math.min(0.999, ctx.state[3] + 0.05));
         projectOntoDisk(ctx.state);
         value = {
@@ -648,7 +782,7 @@ export class Evaluator {
         };
         break;
       case 'modelar':
-        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] + 0.1));
+        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] + 0.10));
         ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] + 0.05));
         projectOntoDisk(ctx.state);
         value = {
@@ -674,7 +808,7 @@ export class Evaluator {
         };
         break;
 
-      // Lote 3: 10 verbos no-core
+      // --- Lote 3: Verbos No-Core (Criptográficos y de Sistema) ---
       case 'encriptar':
         ctx.state[7] = clamp01(ctx.state[7] - 0.05);
         ctx.state[4] = clamp01(ctx.state[4] + 0.02);
@@ -754,7 +888,7 @@ export class Evaluator {
         };
         break;
       case 'expandir':
-        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] + 0.1));
+        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] + 0.10));
         ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] + 0.02));
         projectOntoDisk(ctx.state);
         value = {
@@ -764,7 +898,7 @@ export class Evaluator {
         };
         break;
       case 'contraer':
-        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] - 0.1));
+        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] - 0.10));
         ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] - 0.02));
         projectOntoDisk(ctx.state);
         value = {
@@ -774,7 +908,7 @@ export class Evaluator {
         };
         break;
 
-      // Lote 4: 10 verbos no-core
+      // --- Lote 4: Verbos No-Core (Economía, Control y Meta) ---
       case 'extraer':
         ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] - 0.05));
         ctx.state[5] = clamp01(ctx.state[5] - 0.05);
@@ -796,7 +930,7 @@ export class Evaluator {
         };
         break;
       case 'protocolo':
-        ctx.state[3] = Math.max(-0.999, Math.min(0.999, ctx.state[3] + 0.1));
+        ctx.state[3] = Math.max(-0.999, Math.min(0.999, ctx.state[3] + 0.10));
         projectOntoDisk(ctx.state);
         value = {
           kind: 'Effect',
@@ -825,8 +959,8 @@ export class Evaluator {
         };
         break;
       case 'olvidar':
-        ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] - 0.1));
-        ctx.state[7] = clamp01(ctx.state[7] + 0.1);
+        ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] - 0.10));
+        ctx.state[7] = clamp01(ctx.state[7] + 0.10);
         projectOntoDisk(ctx.state);
         value = {
           kind: 'Effect',
@@ -871,10 +1005,10 @@ export class Evaluator {
         };
         break;
 
-      // Lote 5: 10 verbos no-core
+      // --- Lote 5: Verbos No-Core (Biología, Simulación y Gobernanza) ---
       case 'evolucionar':
-        ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] + 0.1));
-        ctx.state[7] = clamp01(ctx.state[7] - 0.1);
+        ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] + 0.10));
+        ctx.state[7] = clamp01(ctx.state[7] - 0.10);
         projectOntoDisk(ctx.state);
         value = {
           kind: 'Effect',
@@ -883,8 +1017,8 @@ export class Evaluator {
         };
         break;
       case 'hibernar':
-        ctx.state[5] = clamp01(ctx.state[5] - 0.1);
-        ctx.state[1] = Math.max(-0.999, Math.min(0.999, ctx.state[1] - 0.1));
+        ctx.state[5] = clamp01(ctx.state[5] - 0.10);
+        ctx.state[1] = Math.max(-0.999, Math.min(0.999, ctx.state[1] - 0.10));
         projectOntoDisk(ctx.state);
         value = {
           kind: 'Effect',
@@ -893,8 +1027,8 @@ export class Evaluator {
         };
         break;
       case 'orquestar':
-        ctx.state[3] = Math.max(-0.999, Math.min(0.999, ctx.state[3] + 0.1));
-        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] + 0.1));
+        ctx.state[3] = Math.max(-0.999, Math.min(0.999, ctx.state[3] + 0.10));
+        ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] + 0.10));
         projectOntoDisk(ctx.state);
         value = {
           kind: 'Effect',
@@ -903,7 +1037,7 @@ export class Evaluator {
         };
         break;
       case 'estimular':
-        ctx.state[5] = clamp01(ctx.state[5] + 0.1);
+        ctx.state[5] = clamp01(ctx.state[5] + 0.10);
         ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] + 0.05));
         projectOntoDisk(ctx.state);
         value = {
@@ -949,7 +1083,7 @@ export class Evaluator {
         };
         break;
       case 'cosechar':
-        ctx.state[5] = clamp01(ctx.state[5] + 0.1);
+        ctx.state[5] = clamp01(ctx.state[5] + 0.10);
         ctx.state[1] = Math.max(-0.999, Math.min(0.999, ctx.state[1] + 0.05));
         projectOntoDisk(ctx.state);
         value = {
@@ -968,13 +1102,7 @@ export class Evaluator {
         };
         break;
 
-      case 'ejecutar':
-      case 'iterar':
-      case 'esperar':
-        value = { kind: 'Bool', value: true };
-        break;
-
-      // Lote 6: 73/73
+      // --- Lote 6: Cierre de Diccionario (73/73) ---
       case 'cultivar':
         ctx.state[0] = Math.max(-0.999, Math.min(0.999, ctx.state[0] + 0.08));
         ctx.state[2] = Math.max(-0.999, Math.min(0.999, ctx.state[2] + 0.08));

@@ -18,7 +18,9 @@ import {
   Layers, 
   Activity,
   Cpu,
-  Share2
+  Share2,
+  Image as ImageIcon,
+  X
 } from 'lucide-react';
 import { simular_estado_sensorial } from '../lib/lyapunov';
 import {
@@ -259,6 +261,10 @@ export default function KoriHelloWorldStudio() {
   const [importError, setImportError] = useState<string | null>(null);
   const [activeLayout, setActiveLayout] = useState<LayoutSection[] | undefined>(undefined);
   const [activeManifestName, setActiveManifestName] = useState<string | undefined>(undefined);
+  const [residuoImageUrl, setResiduoImageUrl] = useState<string | null>(null);
+  const [residuoBlendMode, setResiduoBlendMode] = useState<'replace' | 'mix'>('replace');
+  const [injectedResiduoLine, setInjectedResiduoLine] = useState<string | null>(null);
+  const [loadedImageReady, setLoadedImageReady] = useState(0);
   const [engineReady, setEngineReady] = useState(false);
   const [engineKind, setEngineKind] = useState<KoriEngineKind | 'loading'>('loading');
   const [wasmMetrics, setWasmMetrics] = useState<{ initMs: number | null; evalMs: number | null }>({
@@ -278,6 +284,7 @@ export default function KoriHelloWorldStudio() {
   });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loadedImageRef = useRef<HTMLImageElement | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -360,11 +367,39 @@ export default function KoriHelloWorldStudio() {
     };
   }, []);
 
+  // Precargar HTMLImageElement cuando cambia residuo_renderizable (Capa 4)
+  useEffect(() => {
+    if (!residuoImageUrl) {
+      loadedImageRef.current = null;
+      setLoadedImageReady((n) => n + 1);
+      return;
+    }
+    let cancelled = false;
+    const img = new window.Image();
+    img.onload = () => {
+      if (!cancelled) {
+        loadedImageRef.current = img;
+        setLoadedImageReady((n) => n + 1);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        loadedImageRef.current = null;
+        setImportError('No se pudo decodificar la imagen de Capa 4 en el navegador');
+      }
+    };
+    img.src = residuoImageUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [residuoImageUrl]);
+
   // Fase 7: serialización canónica v2.0 (round-trip verificable con kScriptV2)
   useEffect(() => {
     const manifest = buildManifestFromState(state8D);
-    setKokoCode(serializeKokoV2Canonical(manifest));
-  }, [state8D]);
+    const base = serializeKokoV2Canonical(manifest);
+    setKokoCode(injectedResiduoLine ? `${base}\n${injectedResiduoLine}\n` : base);
+  }, [state8D, injectedResiduoLine]);
 
   // Audio Microphone Pitch Detection
   const toggleMicrophone = async () => {
@@ -484,6 +519,79 @@ export default function KoriHelloWorldStudio() {
       ctx.fillStyle = '#1D1D1B';
       ctx.fillRect(0, 0, w, h);
 
+      const loadedImg = loadedImageRef.current;
+      if (residuoImageUrl && loadedImg && loadedImg.width > 0 && loadedImg.height > 0) {
+        const baseScale = Math.min(w / loadedImg.width, h / loadedImg.height);
+        const spatialScale = 0.75 + state8D.espacial * 0.5;
+        const drawW = loadedImg.width * baseScale * spatialScale;
+        const drawH = loadedImg.height * baseScale * spatialScale;
+        const causalRotation = (state8D.causal - DEFAULT_STATE.causal) * 0.55;
+
+        const contrastPct = Math.max(45, 50 + state8D.conceptual * 125);
+        const brightnessPct = Math.max(50, 100 + (state8D.energetica - DEFAULT_STATE.energetica) * 75);
+        const eticaFactor = Math.max(0, state8D.etica - 0.85); // 0.00..0.14
+        const saturatePct = 90 + eticaFactor * 520; // 90%..163%
+        const sepiaPct = eticaFactor * 160; // 0%..22.4%
+        const hueDeg = (state8D.resonancia - DEFAULT_STATE.resonancia) * 360;
+        const temporalBlur = Math.max(0, state8D.temporal - DEFAULT_STATE.temporal) * 16;
+        const uncertaintyBlur = Math.max(0, state8D.incertidumbre - DEFAULT_STATE.incertidumbre) * 10;
+        const totalBlurPx = temporalBlur + uncertaintyBlur;
+
+        // Estela temporal suave cuando Temporal > 0.22
+        if (state8D.temporal > 0.22) {
+          const echoFactor = Math.min(1, (state8D.temporal - 0.22) / 0.73);
+          const echoOffsetX = Math.sin(t * 2.5) * 18 * echoFactor;
+          const echoOffsetY = Math.cos(t * 1.9) * 8 * echoFactor;
+          ctx.save();
+          ctx.translate(w / 2 + echoOffsetX, h / 2 + echoOffsetY);
+          ctx.rotate(causalRotation);
+          ctx.globalAlpha = 0.16 + echoFactor * 0.18;
+          ctx.filter = `blur(${(totalBlurPx * 0.65).toFixed(2)}px) hue-rotate(${(hueDeg + 15).toFixed(1)}deg)`;
+          ctx.drawImage(loadedImg, -drawW / 2, -drawH / 2, drawW, drawH);
+          ctx.restore();
+          ctx.filter = 'none';
+        }
+
+        ctx.save();
+        ctx.translate(w / 2, h / 2);
+        ctx.rotate(causalRotation);
+        ctx.filter = [
+          `contrast(${contrastPct.toFixed(1)}%)`,
+          `brightness(${brightnessPct.toFixed(1)}%)`,
+          `saturate(${saturatePct.toFixed(1)}%)`,
+          `sepia(${sepiaPct.toFixed(1)}%)`,
+          `hue-rotate(${hueDeg.toFixed(1)}deg)`,
+          totalBlurPx > 0.05 ? `blur(${totalBlurPx.toFixed(2)}px)` : 'blur(0px)',
+        ].join(' ');
+        ctx.drawImage(loadedImg, -drawW / 2, -drawH / 2, drawW, drawH);
+        ctx.restore();
+        ctx.filter = 'none';
+
+        // Glitch / interferencia cuántica proporcional a Incertidumbre > 0.12
+        if (state8D.incertidumbre > 0.12) {
+          const glitchIntensity = Math.min(1, (state8D.incertidumbre - 0.12) / 0.38);
+          const sliceCount = Math.max(2, Math.floor(glitchIntensity * 10));
+          ctx.save();
+          for (let g = 0; g < sliceCount; g++) {
+            const bandY = ((Math.sin(t * 7.3 + g * 1.9) * 0.5 + 0.5) * h) % h;
+            const bandH = 2 + ((g * 5) % 8);
+            ctx.fillStyle =
+              g % 2 === 0
+                ? `rgba(233, 78, 90, ${(0.08 + glitchIntensity * 0.18).toFixed(2)})`
+                : `rgba(175, 154, 202, ${(0.08 + glitchIntensity * 0.18).toFixed(2)})`;
+            ctx.fillRect(0, bandY, w, bandH);
+          }
+          ctx.restore();
+        }
+
+        if (residuoBlendMode === 'replace') {
+          if (isAnimating) {
+            animFrameRef.current = requestAnimationFrame(render);
+          }
+          return;
+        }
+      }
+
       const cx = w / 2;
       const cy = h * 0.82;
 
@@ -495,6 +603,11 @@ export default function KoriHelloWorldStudio() {
       const resonanceGlow = state8D.resonancia * 1000;
       const jitter = state8D.incertidumbre * 0.08;
       const ethicsAura = state8D.etica; // >= 0.85
+
+      if (residuoImageUrl && loadedImg) {
+        ctx.save();
+        ctx.globalAlpha = 0.55;
+      }
 
       // Recursive Fractal Biotic Tree / Barnsley IFS
       const drawBranch = (
@@ -510,9 +623,6 @@ export default function KoriHelloWorldStudio() {
         const xEnd = x + Math.sin(angle) * length;
         const yEnd = y - Math.cos(angle) * length;
 
-        // Color based on Solfeggio resonance + depth + ethical aura (#af9aca / #e94e5a / amber #f59e0b)
-        const hueRatio = (currentDepth / depth + state8D.resonancia + Math.sin(t + branchIndex) * 0.1) % 1;
-        
         ctx.beginPath();
         ctx.moveTo(x, y);
         ctx.lineTo(xEnd, yEnd);
@@ -562,6 +672,10 @@ export default function KoriHelloWorldStudio() {
 
       drawBranch(cx, cy, initialLength, 0, depth, 1);
 
+      if (residuoImageUrl && loadedImg) {
+        ctx.restore();
+      }
+
       if (isAnimating) {
         animFrameRef.current = requestAnimationFrame(render);
       }
@@ -572,7 +686,7 @@ export default function KoriHelloWorldStudio() {
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
     };
-  }, [state8D, isAnimating]);
+  }, [state8D, isAnimating, residuoImageUrl, residuoBlendMode, loadedImageReady]);
 
   const handleSliderChange = (dim: keyof State8D, val: number) => {
     setState8D(prev => {
@@ -626,6 +740,15 @@ export default function KoriHelloWorldStudio() {
       setState8D(nextState);
       setActiveLayout(result.evaluation.layout);
       setActiveManifestName(result.rimaName);
+      if (result.evaluation.residuo_renderizable) {
+        setResiduoImageUrl(result.evaluation.residuo_renderizable);
+        setInjectedResiduoLine(
+          `RESIDUO: Tipo["image"] | Imagen["${result.evaluation.residuo_renderizable}"];`
+        );
+      } else {
+        setResiduoImageUrl(null);
+        setInjectedResiduoLine(null);
+      }
       setEngineKind(result.engine);
       setWasmMetrics({
         initMs: result.initDurationMs,
@@ -640,10 +763,65 @@ export default function KoriHelloWorldStudio() {
     }
   };
 
+  // Capa 4: cargar imagen local, inyectar RESIDUO Base64 en .koko y evaluar en caliente
+  const handleLoadPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            resolve(reader.result);
+          } else {
+            reject(new Error('Formato de lectura inválido'));
+          }
+        };
+        reader.onerror = () => reject(reader.error ?? new Error('Error leyendo imagen'));
+        reader.readAsDataURL(file);
+      });
+
+      const residuoLine = `RESIDUO: Tipo["image"] | Imagen["${dataUrl}"];`;
+      const baseManifest = serializeKokoV2Canonical(buildManifestFromState(state8D));
+      const nextKokoSource = `${baseManifest}\n${residuoLine}\n`;
+
+      const result = await evaluateKokoWasmWithMeta(nextKokoSource);
+      const fs = result.evaluation.finalState;
+      setImportError(null);
+      setInjectedResiduoLine(residuoLine);
+      setResiduoImageUrl(result.evaluation.residuo_renderizable ?? dataUrl);
+      setState8D({
+        conceptual: fs[0],
+        temporal: fs[1],
+        espacial: fs[2],
+        causal: fs[3],
+        etica: Math.max(0.85, Math.min(0.99, fs[4])),
+        energetica: Math.max(0, Math.min(1, fs[5])),
+        resonancia: Math.max(0, Math.min(1, fs[6])),
+        incertidumbre: Math.max(0, Math.min(1, fs[7])),
+      });
+      setEngineKind(result.engine);
+      setWasmMetrics({
+        initMs: result.initDurationMs,
+        evalMs: result.evalDurationMs,
+      });
+      setEngineReady(true);
+    } catch (err) {
+      console.error('Error cargando foto en Capa 4:', err);
+      setImportError('No se pudo inyectar o decodificar la foto seleccionada en Capa 4');
+    } finally {
+      inputEl.value = '';
+    }
+  };
+
   const resetToCanonical = () => {
     setImportError(null);
     setActiveLayout(undefined);
     setActiveManifestName(undefined);
+    setResiduoImageUrl(null);
+    setInjectedResiduoLine(null);
     setState8D(DEFAULT_STATE);
   };
 
@@ -746,6 +924,12 @@ export default function KoriHelloWorldStudio() {
             Importar
             <input type="file" accept=".koko,.txt" onChange={handleImportKoko} className="hidden" />
           </label>
+
+          <label className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold bg-[#e94e5a]/10 hover:bg-[#e94e5a]/20 text-[#1D1D1B] border border-[#e94e5a]/40 shadow-sm cursor-pointer transition-all">
+            <ImageIcon className="w-4 h-4 text-[#e94e5a]" />
+            Cargar Foto
+            <input type="file" accept="image/*" onChange={handleLoadPhoto} className="hidden" />
+          </label>
         </div>
       </div>
 
@@ -777,10 +961,46 @@ export default function KoriHelloWorldStudio() {
             {/* Top Overlay Badge */}
             <div className="absolute top-4 left-4 flex items-center gap-2 bg-black/60 backdrop-blur-md px-3 py-1.5 rounded-xl border border-white/10 text-white text-xs">
               <Sparkles className="w-3.5 h-3.5 text-[#af9aca]" />
-              <span className="font-semibold">Fractal Biótico Barnsley IFS</span>
+              <span className="font-semibold">
+                {residuoImageUrl ? 'Capa 4 • Residuo Multimedia' : 'Fractal Biótico Barnsley IFS'}
+              </span>
               <span className="text-[#af9aca]">•</span>
-              <span className="text-white/70">8D Resonante</span>
+              <span className="text-white/70">
+                {residuoImageUrl ? (residuoBlendMode === 'mix' ? 'Mezcla 8D' : 'Imagen Real') : '8D Resonante'}
+              </span>
             </div>
+
+            {residuoImageUrl && (
+              <div className="absolute top-4 right-4 flex items-center gap-2 flex-wrap justify-end">
+                <button
+                  type="button"
+                  onClick={() => setState8D(DEFAULT_STATE)}
+                  title="Quitar filtros 8D y volver a los valores base sin perder la imagen"
+                  className="bg-black/65 hover:bg-black/80 backdrop-blur-md px-2.5 py-1.5 rounded-xl border border-white/15 text-white text-[11px] font-bold flex items-center gap-1 transition-all"
+                >
+                  <RotateCcw className="w-3 h-3 text-[#af9aca]" />
+                  Restablecer Imagen
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResiduoBlendMode((m) => (m === 'replace' ? 'mix' : 'replace'))}
+                  className="bg-black/65 hover:bg-black/80 backdrop-blur-md px-2.5 py-1.5 rounded-xl border border-[#af9aca]/40 text-white text-[11px] font-bold transition-all"
+                >
+                  {residuoBlendMode === 'replace' ? 'Mezclar Fractal' : 'Solo Imagen'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResiduoImageUrl(null);
+                    setInjectedResiduoLine(null);
+                  }}
+                  title="Quitar imagen de Capa 4"
+                  className="bg-black/65 hover:bg-[#e94e5a] backdrop-blur-md p-1.5 rounded-xl border border-white/15 text-white transition-all"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
             {/* Live Audio Frequency Indicator */}
             {isListeningMic && (

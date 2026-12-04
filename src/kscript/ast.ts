@@ -87,6 +87,198 @@ export interface NamedParam {
   value: Parametro;
 }
 
+/// Datos multimedia/binarios decodificados desde Capa 4 (`RESIDUO`).
+export interface ResiduoData {
+  mimeType: string;
+  base64: string;
+  bytes: Uint8Array;
+}
+
+/// Decodifica una cadena Base64 estándar o URL-safe (ignorando espacios/saltos de línea).
+export function decodeBase64(input: string): Uint8Array {
+  const vals: number[] = [];
+  let padCount = 0;
+
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code === 32 || code === 10 || code === 13 || code === 9) {
+      continue;
+    }
+    if (code === 61) {
+      padCount += 1;
+      continue;
+    }
+    if (padCount > 0) {
+      throw new Error("carácter Base64 después de padding '='");
+    }
+
+    let v: number;
+    if (code >= 65 && code <= 90) {
+      v = code - 65;
+    } else if (code >= 97 && code <= 122) {
+      v = code - 97 + 26;
+    } else if (code >= 48 && code <= 57) {
+      v = code - 48 + 52;
+    } else if (code === 43 || code === 45) {
+      v = 62;
+    } else if (code === 47 || code === 95) {
+      v = 63;
+    } else {
+      throw new Error(`carácter Base64 inválido: 0x${code.toString(16)}`);
+    }
+    vals.push(v);
+  }
+
+  if (vals.length % 4 === 1) {
+    throw new Error('longitud Base64 inválida');
+  }
+
+  const out: number[] = [];
+  let i = 0;
+  while (i + 4 <= vals.length) {
+    const n =
+      (vals[i] << 18) | (vals[i + 1] << 12) | (vals[i + 2] << 6) | vals[i + 3];
+    out.push((n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff);
+    i += 4;
+  }
+
+  const rem = vals.length - i;
+  if (rem === 2) {
+    const n = (vals[i] << 18) | (vals[i + 1] << 12);
+    out.push((n >> 16) & 0xff);
+  } else if (rem === 3) {
+    const n = (vals[i] << 18) | (vals[i + 1] << 12) | (vals[i + 2] << 6);
+    out.push((n >> 16) & 0xff, (n >> 8) & 0xff);
+  }
+
+  return new Uint8Array(out);
+}
+
+/// Detecta MIME type de imagen a partir de magic bytes.
+export function sniffImageMime(bytes: Uint8Array): string | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  try {
+    const text = new TextDecoder('utf-8', { fatal: false })
+      .decode(bytes.subarray(0, Math.min(bytes.length, 512)))
+      .trimStart();
+    if (
+      text.startsWith('<svg') ||
+      (text.startsWith('<?xml') && text.includes('<svg'))
+    ) {
+      return 'image/svg+xml';
+    }
+  } catch {
+    // ignorar si no es texto UTF-8 válido
+  }
+  return null;
+}
+
+/// Intenta interpretar un string o Data URL (`data:<mime>;base64,...`) como `ResiduoData`.
+export function parseResiduoData(
+  raw: string,
+  hintMime?: string
+): ResiduoData | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let parsedMime: string | undefined;
+  let rawB64: string;
+
+  if (trimmed.startsWith('data:')) {
+    const rest = trimmed.slice(5);
+    const markerIdx = rest.indexOf(';base64,');
+    if (markerIdx === -1) return null;
+    parsedMime = rest.slice(0, markerIdx).trim();
+    rawB64 = rest.slice(markerIdx + 8);
+  } else {
+    rawB64 = trimmed;
+  }
+
+  const cleanB64 = rawB64.replace(/[\s]+/g, '');
+  if (!cleanB64) return null;
+
+  let bytes: Uint8Array;
+  try {
+    bytes = decodeBase64(cleanB64);
+  } catch {
+    return null;
+  }
+  if (bytes.length === 0) return null;
+
+  let resolvedMime: string;
+  if (parsedMime && parsedMime.length > 0) {
+    resolvedMime = parsedMime;
+  } else if (
+    hintMime &&
+    hintMime.length > 0 &&
+    hintMime.toLowerCase() !== 'image'
+  ) {
+    resolvedMime = hintMime;
+  } else {
+    const sniffed = sniffImageMime(bytes);
+    if (sniffed) {
+      resolvedMime = sniffed;
+    } else if (hintMime && hintMime.toLowerCase() === 'image') {
+      resolvedMime = 'image/png';
+    } else {
+      resolvedMime = 'application/octet-stream';
+    }
+  }
+
+  return {
+    mimeType: resolvedMime,
+    base64: cleanB64,
+    bytes,
+  };
+}
+
 /// Un valor literal o calculado dentro de un parámetro.
 export type Parametro =
   | { kind: 'Number'; value: number }
@@ -97,7 +289,9 @@ export type Parametro =
   | { kind: 'Reference'; value: string }
   | { kind: 'Array'; value: Parametro[] }
   | { kind: 'KeyValue'; value: NamedParam }
-  | { kind: 'BinaryOp'; op: BinaryOperator; left: Parametro; right: Parametro };
+  | { kind: 'BinaryOp'; op: BinaryOperator; left: Parametro; right: Parametro }
+  | { kind: 'ResiduoData'; value: ResiduoData };
+
 
 // ============================================================================
 // MODIFICADORES
