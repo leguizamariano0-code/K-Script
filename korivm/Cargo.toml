@@ -2,8 +2,8 @@
 name = "korivm"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
-description = "Kori Neural OS — Kernel Virtual (K-Script / .koko v2.0)"
+rust-version = "1.85"
+description = "Kori Neural OS — Kernel Virtual (K-Script / .koko v3.0)"
 license = "MIT"
 repository = "https://github.com/leguizamariano0-code/k-script"
 homepage = "https://k-script.vercel.app"
@@ -15,8 +15,11 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Core sin dependencias de runtime externas; wasm-bindgen habilita el target WASM.
+# Core con BLAKE3, FIPS 204 ML-DSA-44 y gzip (no_std/WASM-safe) + wasm-bindgen
 wasm-bindgen = "0.2"
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-44"] }
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 proptest = "1.4"

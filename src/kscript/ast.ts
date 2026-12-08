@@ -87,74 +87,149 @@ export interface NamedParam {
   value: Parametro;
 }
 
-/// Datos multimedia/binarios decodificados desde Capa 4 (`RESIDUO`).
 export interface ResiduoData {
   mimeType: string;
   base64: string;
   bytes: Uint8Array;
 }
 
-/// Decodifica una cadena Base64 estándar o URL-safe (ignorando espacios/saltos de línea).
-export function decodeBase64(input: string): Uint8Array {
+/// Un valor literal o calculado dentro de un parámetro.
+export type Parametro =
+  | { kind: 'Number'; value: number }
+  | { kind: 'Integer'; value: number }
+  | { kind: 'String'; value: string }
+  | { kind: 'Identifier'; value: string }
+  | { kind: 'Hertz'; value: number }
+  | { kind: 'Reference'; value: string }
+  | { kind: 'Array'; value: Parametro[] }
+  | { kind: 'KeyValue'; value: NamedParam }
+  | { kind: 'BinaryOp'; op: BinaryOperator; left: Parametro; right: Parametro }
+  | { kind: 'ResiduoData'; value: ResiduoData };
+
+const BASE64_LOOKUP = (() => {
+  const table = new Int16Array(128).fill(-1);
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < chars.length; i++) {
+    table[chars.charCodeAt(i)] = i;
+  }
+  table['-'.charCodeAt(0)] = 62;
+  table['_'.charCodeAt(0)] = 63;
+  return table;
+})();
+
+export function decodeBase64(input: string): Uint8Array | null {
   const vals: number[] = [];
   let padCount = 0;
-
   for (let i = 0; i < input.length; i++) {
     const code = input.charCodeAt(i);
-    if (code === 32 || code === 10 || code === 13 || code === 9) {
-      continue;
-    }
+    if (code === 32 || code === 10 || code === 13 || code === 9) continue;
     if (code === 61) {
-      padCount += 1;
+      padCount++;
       continue;
     }
-    if (padCount > 0) {
-      throw new Error("carácter Base64 después de padding '='");
-    }
-
-    let v: number;
-    if (code >= 65 && code <= 90) {
-      v = code - 65;
-    } else if (code >= 97 && code <= 122) {
-      v = code - 97 + 26;
-    } else if (code >= 48 && code <= 57) {
-      v = code - 48 + 52;
-    } else if (code === 43 || code === 45) {
-      v = 62;
-    } else if (code === 47 || code === 95) {
-      v = 63;
-    } else {
-      throw new Error(`carácter Base64 inválido: 0x${code.toString(16)}`);
-    }
+    if (padCount > 0 || code >= 128) return null;
+    const v = BASE64_LOOKUP[code];
+    if (v < 0) return null;
     vals.push(v);
   }
-
-  if (vals.length % 4 === 1) {
-    throw new Error('longitud Base64 inválida');
-  }
-
-  const out: number[] = [];
+  if (vals.length % 4 === 1) return null;
+  const out = new Uint8Array(Math.floor((vals.length * 3) / 4));
+  let outPos = 0;
   let i = 0;
   while (i + 4 <= vals.length) {
-    const n =
-      (vals[i] << 18) | (vals[i + 1] << 12) | (vals[i + 2] << 6) | vals[i + 3];
-    out.push((n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff);
+    const n = (vals[i] << 18) | (vals[i + 1] << 12) | (vals[i + 2] << 6) | vals[i + 3];
+    out[outPos++] = (n >> 16) & 0xff;
+    out[outPos++] = (n >> 8) & 0xff;
+    out[outPos++] = n & 0xff;
     i += 4;
   }
-
   const rem = vals.length - i;
   if (rem === 2) {
     const n = (vals[i] << 18) | (vals[i + 1] << 12);
-    out.push((n >> 16) & 0xff);
+    out[outPos++] = (n >> 16) & 0xff;
   } else if (rem === 3) {
     const n = (vals[i] << 18) | (vals[i + 1] << 12) | (vals[i + 2] << 6);
-    out.push((n >> 16) & 0xff, (n >> 8) & 0xff);
+    out[outPos++] = (n >> 16) & 0xff;
+    out[outPos++] = (n >> 8) & 0xff;
   }
-
-  return new Uint8Array(out);
+  return out.subarray(0, outPos);
 }
 
-/// Detecta MIME type de imagen a partir de magic bytes.
+const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+export function encodeBase64(input: Uint8Array): string {
+  let out = '';
+  let i = 0;
+  while (i + 3 <= input.length) {
+    const n = (input[i] << 16) | (input[i + 1] << 8) | input[i + 2];
+    out +=
+      BASE64_CHARS[(n >>> 18) & 0x3f] +
+      BASE64_CHARS[(n >>> 12) & 0x3f] +
+      BASE64_CHARS[(n >>> 6) & 0x3f] +
+      BASE64_CHARS[n & 0x3f];
+    i += 3;
+  }
+  const rem = input.length - i;
+  if (rem === 1) {
+    const n = input[i] << 16;
+    out += BASE64_CHARS[(n >>> 18) & 0x3f] + BASE64_CHARS[(n >>> 12) & 0x3f] + '==';
+  } else if (rem === 2) {
+    const n = (input[i] << 16) | (input[i + 1] << 8);
+    out +=
+      BASE64_CHARS[(n >>> 18) & 0x3f] +
+      BASE64_CHARS[(n >>> 12) & 0x3f] +
+      BASE64_CHARS[(n >>> 6) & 0x3f] +
+      '=';
+  }
+  return out;
+}
+
+/// Extrae el contenido canónico sin la línea/bloque `FIRMA:` para hash BLAKE3 y firma ML-DSA-44.
+/// Garantiza paridad bit-a-bit con `korivm/src/kscript/ast.rs::strip_firma_from_koko_source`.
+export function stripFirmaFromKokoSource(source: string): string {
+  const normalized = source.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = normalized.split('\n');
+  const keptLines: string[] = [];
+  let inDouble = false;
+  let inSingle = false;
+
+  for (const line of lines) {
+    let isFirmaLine = false;
+    if (!inDouble && !inSingle) {
+      const trimmed = line.trimStart();
+      if (trimmed.length >= 5 && trimmed.slice(0, 5).toUpperCase() === 'FIRMA') {
+        const rest = trimmed.slice(5).trimStart();
+        if (rest.startsWith(':')) {
+          isFirmaLine = true;
+        }
+      }
+    }
+
+    let escaped = false;
+    for (const ch of line) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\' && (inDouble || inSingle)) {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+      } else if (ch === "'" && !inDouble) {
+        inSingle = !inSingle;
+      }
+    }
+
+    if (!isFirmaLine) {
+      keptLines.push(line);
+    }
+  }
+
+  return keptLines.join('\n').trim();
+}
+
 export function sniffImageMime(bytes: Uint8Array): string | null {
   if (
     bytes.length >= 8 &&
@@ -169,12 +244,7 @@ export function sniffImageMime(bytes: Uint8Array): string | null {
   ) {
     return 'image/png';
   }
-  if (
-    bytes.length >= 3 &&
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[2] === 0xff
-  ) {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return 'image/jpeg';
   }
   if (
@@ -182,9 +252,7 @@ export function sniffImageMime(bytes: Uint8Array): string | null {
     bytes[0] === 0x47 &&
     bytes[1] === 0x49 &&
     bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
+    bytes[3] === 0x38
   ) {
     return 'image/gif';
   }
@@ -204,73 +272,194 @@ export function sniffImageMime(bytes: Uint8Array): string | null {
   if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
     return 'image/bmp';
   }
-  try {
-    const text = new TextDecoder('utf-8', { fatal: false })
-      .decode(bytes.subarray(0, Math.min(bytes.length, 512)))
-      .trimStart();
-    if (
-      text.startsWith('<svg') ||
-      (text.startsWith('<?xml') && text.includes('<svg'))
-    ) {
-      return 'image/svg+xml';
-    }
-  } catch {
-    // ignorar si no es texto UTF-8 válido
+  const head = new TextDecoder().decode(bytes.subarray(0, 128)).trimStart();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
+    return 'image/svg+xml';
   }
   return null;
 }
 
-/// Intenta interpretar un string o Data URL (`data:<mime>;base64,...`) como `ResiduoData`.
-export function parseResiduoData(
-  raw: string,
-  hintMime?: string
-): ResiduoData | null {
+/// Detecta MIME type de audio a partir de magic bytes (RIFF/WAV, OggS, ID3/FFFB MP3).
+export function sniffAudioMime(bytes: Uint8Array): string | null {
+  const isWebp =
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50;
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    !isWebp
+  ) {
+    return 'audio/wav';
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x67 &&
+    bytes[2] === 0x67 &&
+    bytes[3] === 0x53
+  ) {
+    return 'audio/ogg';
+  }
+  if (
+    (bytes.length >= 3 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+    (bytes.length >= 2 &&
+      bytes[0] === 0xff &&
+      (bytes[1] === 0xfb || bytes[1] === 0xf3 || bytes[1] === 0xf2 || bytes[1] === 0xfa))
+  ) {
+    return 'audio/mpeg';
+  }
+  return null;
+}
+
+/// Detecta MIME type de modelos 3D a partir de magic bytes (GLB "glTF", glTF JSON, Wavefront OBJ "v "/"f " o firma legacy "Obj\0").
+export function sniff3dMime(bytes: Uint8Array): string | null {
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x67 &&
+    bytes[1] === 0x6c &&
+    bytes[2] === 0x54 &&
+    bytes[3] === 0x46
+  ) {
+    return 'model/gltf-binary';
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x62 &&
+    bytes[2] === 0x6a &&
+    bytes[3] === 0x00
+  ) {
+    return 'model/obj';
+  }
+  try {
+    const sample = bytes.subarray(0, Math.min(bytes.length, 4096));
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(sample);
+    const trimmed = text.trimStart();
+    if (
+      trimmed.startsWith('{') &&
+      trimmed.includes('"asset"') &&
+      (trimmed.includes('"scenes"') ||
+        trimmed.includes('"nodes"') ||
+        trimmed.includes('"meshes"') ||
+        trimmed.includes('"buffers"'))
+    ) {
+      return 'model/gltf+json';
+    }
+    const lines = text.split(/\r?\n/);
+    const hasObjGeo = lines.some((rawLine) => {
+      const line = rawLine.trimStart();
+      if (line.startsWith('v ')) {
+        const rest = line.slice(2).trimStart();
+        return /^[-+\d]/.test(rest);
+      }
+      if (line.startsWith('f ')) {
+        const rest = line.slice(2).trimStart();
+        return /^\d/.test(rest);
+      }
+      return false;
+    });
+    if (hasObjGeo) {
+      return 'model/obj';
+    }
+  } catch {
+    // No es UTF-8 válido
+  }
+  return null;
+}
+
+/// Verifica que los primeros bytes (Magic Bytes) coincidan con el `Tipo` del Manifiesto.
+/// Retorna `true` si coincide, `false` si hay mismatch, o `null` si el tipo no exige firma binaria.
+export function matchesMagicBytes(tipo: string, bytes: Uint8Array): boolean | null {
+  const t = tipo.trim().toLowerCase();
+  if (t === 'image' || t.startsWith('image/')) {
+    const isPng =
+      bytes.length >= 4 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47;
+    const isJpg =
+      bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const isGif =
+      bytes.length >= 6 &&
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61;
+    const isWebp =
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50;
+    const isBmp = bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d;
+    return isPng || isJpg || isGif || isWebp || isBmp;
+  }
+  if (t === 'audio' || t.startsWith('audio/')) {
+    return sniffAudioMime(bytes) !== null;
+  }
+  if (t === '3d' || t.startsWith('model/')) {
+    return sniff3dMime(bytes) !== null;
+  }
+  return null;
+}
+
+export function parseResiduoData(raw: string, hintMime?: string): ResiduoData | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  let parsedMime: string | undefined;
-  let rawB64: string;
-
+  let parsedMime: string | null = null;
+  let rawB64 = trimmed;
   if (trimmed.startsWith('data:')) {
-    const rest = trimmed.slice(5);
-    const markerIdx = rest.indexOf(';base64,');
+    const markerIdx = trimmed.indexOf(';base64,');
     if (markerIdx === -1) return null;
-    parsedMime = rest.slice(0, markerIdx).trim();
-    rawB64 = rest.slice(markerIdx + 8);
-  } else {
-    rawB64 = trimmed;
+    parsedMime = trimmed.slice(5, markerIdx).trim();
+    rawB64 = trimmed.slice(markerIdx + 8);
   }
 
-  const cleanB64 = rawB64.replace(/[\s]+/g, '');
+  const cleanB64 = rawB64.replace(/\s+/g, '');
   if (!cleanB64) return null;
 
-  let bytes: Uint8Array;
-  try {
-    bytes = decodeBase64(cleanB64);
-  } catch {
-    return null;
-  }
-  if (bytes.length === 0) return null;
+  const bytes = decodeBase64(cleanB64);
+  if (!bytes || bytes.length === 0) return null;
 
-  let resolvedMime: string;
-  if (parsedMime && parsedMime.length > 0) {
-    resolvedMime = parsedMime;
-  } else if (
-    hintMime &&
-    hintMime.length > 0 &&
-    hintMime.toLowerCase() !== 'image'
-  ) {
-    resolvedMime = hintMime;
-  } else {
-    const sniffed = sniffImageMime(bytes);
-    if (sniffed) {
-      resolvedMime = sniffed;
-    } else if (hintMime && hintMime.toLowerCase() === 'image') {
-      resolvedMime = 'image/png';
-    } else {
-      resolvedMime = 'application/octet-stream';
-    }
-  }
+  const sniffedImage = sniffImageMime(bytes);
+  const sniffedAudio = sniffAudioMime(bytes);
+  const sniffed3d = sniff3dMime(bytes);
+  const resolvedMime =
+    parsedMime && parsedMime.length > 0
+      ? parsedMime
+      : hintMime && hintMime.includes('/')
+        ? hintMime
+        : sniffedImage
+          ? sniffedImage
+          : sniffedAudio
+            ? sniffedAudio
+            : sniffed3d
+              ? sniffed3d
+              : hintMime?.toLowerCase() === 'audio'
+                ? 'audio/wav'
+                : hintMime?.toLowerCase() === '3d'
+                  ? 'model/gltf-binary'
+                  : hintMime?.toLowerCase() === 'image'
+                    ? 'image/png'
+                    : 'application/octet-stream';
 
   return {
     mimeType: resolvedMime,
@@ -278,20 +467,6 @@ export function parseResiduoData(
     bytes,
   };
 }
-
-/// Un valor literal o calculado dentro de un parámetro.
-export type Parametro =
-  | { kind: 'Number'; value: number }
-  | { kind: 'Integer'; value: number }
-  | { kind: 'String'; value: string }
-  | { kind: 'Identifier'; value: string }
-  | { kind: 'Hertz'; value: number }
-  | { kind: 'Reference'; value: string }
-  | { kind: 'Array'; value: Parametro[] }
-  | { kind: 'KeyValue'; value: NamedParam }
-  | { kind: 'BinaryOp'; op: BinaryOperator; left: Parametro; right: Parametro }
-  | { kind: 'ResiduoData'; value: ResiduoData };
-
 
 // ============================================================================
 // MODIFICADORES
@@ -393,10 +568,68 @@ export interface InvariantExpr {
   value: number;
 }
 
+/// Manifiesto semántico de identidad, accesibilidad y seguridad en Capa 0 (`MANIFIESTO`).
+export interface Manifiesto {
+  tipo?: string;
+  descripcion?: string;
+  icono?: string;
+  formato?: string;
+  codificacion?: string;
+}
+
+/// Sello criptográfico post-cuántico en Capa 0 (`FIRMA`).
+export interface FirmaBlock {
+  algoritmo: string;
+  hash?: string;
+  sello?: string;
+  publicKey?: string;
+}
+
+export interface CapaItem {
+  nombre: string;
+  z: number;
+  modo: string;
+  opacidad: number;
+  recurso: string;
+}
+
+export interface ModuloItem {
+  nombre: string;
+  tipo: string;
+  lazy: boolean;
+  sandbox: boolean;
+  z: number;
+  recurso: string;
+  modo?: string;
+  activo?: boolean;
+  estado?: 'activo' | 'dormido_lazy';
+}
+
 /// Item topológico de la Capa 1: `Nombre[Hello World]`
 export interface TopologyItem {
   key: string;
   value: Parametro;
+}
+
+/// Bloque de referencia a un Design System maestro en Capa 1 (`REFERENCIA:`).
+export interface ReferenciaBlock {
+  archivo: string;
+  importar: string[];
+  snapshot?: string;
+}
+
+/// Resultado de aplicación de una referencia de Design System.
+export interface ReferenciaResult {
+  archivo: string;
+  importar: string[];
+  importedKeys: string[];
+}
+
+/// Bloque de snapshot explícito de estado 8D y TOPOLOGICOS (`SNAPSHOT:`).
+export interface SnapshotBlock {
+  label?: string;
+  state?: Vector8;
+  topology?: TopologyItem[];
 }
 
 /// Nodo del grafo causal (Capa 2).
@@ -460,11 +693,17 @@ export type StatementKind =
 
   // ---- Koko v2.0 — Capa 0 ----
   | { kind: 'HeaderField'; key: string; value: Parametro }
+  | { kind: 'Firma'; firma: FirmaBlock }
+  | { kind: 'Manifiesto'; manifiesto: Manifiesto }
+  | { kind: 'Composicion'; capas: CapaItem[] }
+  | { kind: 'Modulos'; modulos: ModuloItem[] }
   | { kind: 'Invariant'; invariant: InvariantExpr }
   | { kind: 'Frequencies'; frequencies: number[] }
 
   // ---- Koko v2.0 — Capa 1 ----
   | { kind: 'Topology'; items: TopologyItem[] }
+  | { kind: 'Referencia'; referencia: ReferenciaBlock }
+  | { kind: 'Snapshot'; snapshot: SnapshotBlock }
 
   // ---- Koko v2.0 — Capa 2 ----
   | { kind: 'CausalNode'; node: CausalNode }
@@ -496,6 +735,7 @@ export interface Rima {
   name: string;
   statements: Statement[];
   version: FileVersion;
+  signedPayload?: string;
 }
 
 /// Estadísticas de un archivo.

@@ -15,6 +15,7 @@ export type {
   SubjectRef,
   NamedParam,
   Parametro,
+  ResiduoData,
   BinaryOperator,
   Modificador,
   Tiempo,
@@ -26,7 +27,14 @@ export type {
   LayoutMap,
   RelationalOp,
   InvariantExpr,
+  FirmaBlock,
+  Manifiesto,
+  CapaItem,
+  ModuloItem,
   TopologyItem,
+  ReferenciaBlock,
+  ReferenciaResult,
+  SnapshotBlock,
   CausalNode,
   TrajectoryPoint,
   HarmonicEntry,
@@ -53,6 +61,14 @@ export {
   createRima,
   iterCommands,
   rimaStats,
+  decodeBase64,
+  encodeBase64,
+  stripFirmaFromKokoSource,
+  sniffImageMime,
+  sniffAudioMime,
+  sniff3dMime,
+  matchesMagicBytes,
+  parseResiduoData,
 } from './ast';
 
 // ---- Diccionario v2.0 ----
@@ -96,7 +112,10 @@ export type {
   EvalErrorDetail,
   ExecutionContext,
   EvaluationResult,
+  SnapshotRecord,
+  EvaluateOptions,
   LayoutTree,
+  CompressionStats,
 } from './evaluatorV2';
 
 export {
@@ -104,6 +123,9 @@ export {
   EvalError,
   evaluate,
   evaluate as evaluateV2,
+  rollback,
+  registerDesignSystem,
+  getBuiltinDesignSystems,
   createContext,
   normalizeSolfeggio,
   valueKindName,

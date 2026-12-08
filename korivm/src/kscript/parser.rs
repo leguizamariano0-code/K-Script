@@ -61,7 +61,9 @@ impl Parser {
             .tokenize()
             .map_err(|e| ParseError::new(e.message, e.span))?;
         let mut p = Self::new(tokens);
-        p.parse_program()
+        let mut rima = p.parse_program()?;
+        rima.signed_payload = Some(strip_firma_from_koko_source(input));
+        Ok(rima)
     }
 
     // ---- Programa completo ----
@@ -102,6 +104,7 @@ impl Parser {
             name,
             statements,
             version,
+            signed_payload: None,
         })
     }
 
@@ -112,10 +115,17 @@ impl Parser {
 
         if let Some(ident) = self.peek_identifier() {
             match ident.to_uppercase().as_str() {
-                "VERSION" | "AUTOR" | "HASH" | "FIRMA" => return self.parse_header_field(start),
+                "VERSION" | "AUTOR" | "HASH" => return self.parse_header_field(start),
+                "FIRMA" => return self.parse_firma(start),
+                "MANIFIESTO" => return self.parse_manifiesto(start),
+                "COMPOSICION" => return self.parse_composicion(start),
+                "MODULOS" => return self.parse_modulos(start),
+                "MODULO" => return self.parse_standalone_modulo(start),
                 "INVARIANT" => return self.parse_invariant(start),
                 "FRECUENCIAS" => return self.parse_frequencies(start),
                 "TOPOLOGICOS" => return self.parse_topology(start),
+                "REFERENCIA" => return self.parse_referencia(start),
+                "SNAPSHOT" => return self.parse_snapshot(start),
                 "CAUSAL" => return self.parse_causal_node(start),
                 "ORDEN" => return self.parse_causal_order(start),
                 "RESONANCIA" => return self.parse_resonance(start),
@@ -140,6 +150,291 @@ impl Parser {
             StatementKind::HeaderField { key, value },
             start,
         ))
+    }
+
+    fn parse_firma(&mut self, start: Span) -> Result<Statement, ParseError> {
+        let key = self.expect_identifier()?;
+        self.expect(&Token::Colon)?;
+
+        // Soportar FIRMA estructurada v2 (`Algoritmo["ML-DSA-44"] | Hash["..."] | Sello["..."]`)
+        // y mantener compatibilidad legacy (`FIRMA: ML-DSA-65-TEST`).
+        let is_structured = matches!(self.peek_token(), Token::Identifier(_))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|st| matches!(st.0, Token::OpenBracket));
+
+        if !is_structured {
+            let value = self.parse_param()?;
+            self.consume_optional(&Token::Semicolon);
+            return Ok(Spanned::new(
+                StatementKind::HeaderField { key, value },
+                start,
+            ));
+        }
+
+        let mut firma = FirmaBlock::default();
+        loop {
+            let field_key = self.expect_identifier()?;
+            self.expect(&Token::OpenBracket)?;
+            let param = self.parse_param()?;
+            self.expect(&Token::CloseBracket)?;
+
+            let val_str = match param {
+                Parametro::String(s) | Parametro::Identifier(s) => s,
+                Parametro::Integer(i) => i.to_string(),
+                Parametro::Number(n) => n.to_string(),
+                _ => {
+                    return Err(self.err_at_current(format!(
+                        "valor inválido para campo '{}' en FIRMA",
+                        field_key
+                    )))
+                }
+            };
+
+            match field_key.to_lowercase().as_str() {
+                "algoritmo" | "algorithm" | "alg" => firma.algoritmo = val_str,
+                "hash" | "digest" | "blake3" => firma.hash = Some(val_str),
+                "sello" | "firma" | "signature" | "sig" => firma.sello = Some(val_str),
+                "publickey" | "public_key" | "clavepublica" | "clave_publica" | "pk" => {
+                    firma.public_key = Some(val_str)
+                }
+                _ => {}
+            }
+
+            if !self.consume_optional(&Token::Bar) {
+                break;
+            }
+        }
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Firma(firma), start))
+    }
+
+    fn parse_manifiesto(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("MANIFIESTO")?;
+        self.expect(&Token::Colon)?;
+
+        let mut manifiesto = Manifiesto::default();
+        loop {
+            let key = self.expect_identifier()?;
+            self.expect(&Token::OpenBracket)?;
+            let param = self.parse_param()?;
+            self.expect(&Token::CloseBracket)?;
+
+            let val_str = match param {
+                Parametro::String(s) | Parametro::Identifier(s) => s,
+                Parametro::Integer(i) => i.to_string(),
+                Parametro::Number(n) => n.to_string(),
+                _ => {
+                    return Err(self.err_at_current(format!(
+                        "valor inválido para campo '{}' en MANIFIESTO",
+                        key
+                    )))
+                }
+            };
+
+            match key.to_lowercase().as_str() {
+                "tipo" | "type" => manifiesto.tipo = Some(val_str),
+                "descripcion" | "descripción" | "description" => {
+                    manifiesto.descripcion = Some(val_str)
+                }
+                "icono" | "icon" => manifiesto.icono = Some(val_str),
+                "formato" | "format" | "mime" => manifiesto.formato = Some(val_str),
+                "codificacion" | "codificación" | "encoding" => {
+                    manifiesto.codificacion = Some(val_str)
+                }
+                _ => {}
+            }
+
+            if !self.consume_optional(&Token::Bar) {
+                break;
+            }
+        }
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Manifiesto(manifiesto), start))
+    }
+
+    fn parse_composicion(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("COMPOSICION")?;
+        self.expect(&Token::Colon)?;
+        self.skip_newlines();
+
+        let mut capas = Vec::new();
+        loop {
+            self.skip_newlines();
+            if !self
+                .peek_identifier()
+                .map(|s| s.eq_ignore_ascii_case("CAPA"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            self.expect_keyword("CAPA")?;
+            self.expect(&Token::Colon)?;
+
+            let mut nombre = "Capa".to_string();
+            let mut z = 0;
+            let mut modo = "normal".to_string();
+            let mut opacidad = 1.0;
+            let mut recurso = "".to_string();
+
+            loop {
+                let field_key = self.expect_identifier()?;
+                self.expect(&Token::OpenBracket)?;
+                let param = self.parse_param()?;
+                self.expect(&Token::CloseBracket)?;
+
+                let val_str = match &param {
+                    Parametro::String(s) | Parametro::Identifier(s) => s.clone(),
+                    Parametro::Integer(i) => i.to_string(),
+                    Parametro::Number(n) => n.to_string(),
+                    _ => "".to_string(),
+                };
+
+                match field_key.to_lowercase().as_str() {
+                    "nombre" | "name" => nombre = val_str,
+                    "z" | "zindex" | "depth" => {
+                        if let Parametro::Integer(i) = param {
+                            z = i as i32;
+                        } else if let Ok(i) = val_str.parse::<i32>() {
+                            z = i;
+                        }
+                    }
+                    "modo" | "blend" | "blendmode" => modo = val_str,
+                    "opacidad" | "opacity" => {
+                        if let Parametro::Number(n) = param {
+                            opacidad = n;
+                        } else if let Parametro::Integer(i) = param {
+                            opacidad = i as f64;
+                        } else if let Ok(n) = val_str.parse::<f64>() {
+                            opacidad = n;
+                        }
+                    }
+                    "recurso" | "resource" | "src" | "imagen" | "audio" | "modelo" => {
+                        recurso = val_str
+                    }
+                    _ => {}
+                }
+
+                if !self.consume_optional(&Token::Bar) {
+                    break;
+                }
+            }
+            self.consume_optional(&Token::Semicolon);
+            self.skip_newlines();
+
+            capas.push(CapaItem {
+                nombre,
+                z,
+                modo,
+                opacidad,
+                recurso,
+            });
+        }
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Composicion(capas), start))
+    }
+
+    fn parse_modulo_fields(&mut self) -> Result<ModuloItem, ParseError> {
+        let mut nombre = "Modulo".to_string();
+        let mut tipo = "app".to_string();
+        let mut lazy = true;
+        let mut sandbox = true;
+        let mut z = 0i32;
+        let mut recurso = String::new();
+        let mut modo: Option<String> = None;
+
+        loop {
+            let field_key = self.expect_identifier()?;
+            self.expect(&Token::OpenBracket)?;
+            let param = self.parse_param()?;
+            self.expect(&Token::CloseBracket)?;
+
+            let val_str = match &param {
+                Parametro::String(s) | Parametro::Identifier(s) => s.clone(),
+                Parametro::Integer(i) => i.to_string(),
+                Parametro::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            let lower = val_str.trim().to_lowercase();
+
+            match field_key.to_lowercase().as_str() {
+                "nombre" | "name" => nombre = val_str,
+                "tipo" | "type" => tipo = val_str,
+                "lazy" => {
+                    if matches!(lower.as_str(), "false" | "0" | "no") {
+                        lazy = false;
+                    } else if matches!(lower.as_str(), "true" | "1" | "si") {
+                        lazy = true;
+                    }
+                }
+                "sandbox" => {
+                    if matches!(lower.as_str(), "false" | "0" | "no") {
+                        sandbox = false;
+                    } else if matches!(lower.as_str(), "true" | "1" | "si") {
+                        sandbox = true;
+                    }
+                }
+                "z" | "zindex" | "depth" => {
+                    if let Parametro::Integer(i) = param {
+                        z = i as i32;
+                    } else if let Ok(i) = val_str.parse::<i32>() {
+                        z = i;
+                    }
+                }
+                "modo" | "blend" | "blendmode" => modo = Some(val_str),
+                "recurso" | "resource" | "src" | "imagen" | "audio" | "modelo" => recurso = val_str,
+                _ => {}
+            }
+
+            if !self.consume_optional(&Token::Bar) {
+                break;
+            }
+        }
+
+        Ok(ModuloItem {
+            nombre,
+            tipo,
+            lazy,
+            sandbox,
+            z,
+            recurso,
+            modo,
+            activo: !lazy,
+        })
+    }
+
+    fn parse_modulos(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("MODULOS")?;
+        self.expect(&Token::Colon)?;
+        self.skip_newlines();
+
+        let mut modulos = Vec::new();
+        loop {
+            self.skip_newlines();
+            if !self
+                .peek_identifier()
+                .map(|s| s.eq_ignore_ascii_case("MODULO"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            self.expect_keyword("MODULO")?;
+            self.expect(&Token::Colon)?;
+            modulos.push(self.parse_modulo_fields()?);
+            self.consume_optional(&Token::Semicolon);
+            self.skip_newlines();
+        }
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Modulos(modulos), start))
+    }
+
+    fn parse_standalone_modulo(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("MODULO")?;
+        self.expect(&Token::Colon)?;
+        let modulo = self.parse_modulo_fields()?;
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Modulos(vec![modulo]), start))
     }
 
     fn parse_invariant(&mut self, start: Span) -> Result<Statement, ParseError> {
@@ -185,6 +480,163 @@ impl Parser {
         let value = self.parse_param()?;
         self.expect(&Token::CloseBracket)?;
         Ok(TopologyItem { key, value })
+    }
+
+    fn extract_param_strings(params: &[Parametro], out: &mut Vec<String>) {
+        for p in params {
+            match p {
+                Parametro::String(s) | Parametro::Identifier(s) => {
+                    if !s.trim().is_empty() {
+                        out.push(s.clone());
+                    }
+                }
+                Parametro::Array(items) => Self::extract_param_strings(items, out),
+                Parametro::Integer(i) => out.push(i.to_string()),
+                Parametro::Number(n) => out.push(n.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_referencia(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("REFERENCIA")?;
+        self.expect(&Token::Colon)?;
+
+        let mut archivo = String::new();
+        let mut importar = Vec::new();
+        let mut snapshot: Option<String> = None;
+
+        loop {
+            let field_key = self.expect_identifier()?;
+            self.expect(&Token::OpenBracket)?;
+            let mut items = Vec::new();
+            if !self.check(&Token::CloseBracket) {
+                loop {
+                    items.push(self.parse_param()?);
+                    if !self.consume_optional(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::CloseBracket)?;
+
+            let mut vals = Vec::new();
+            Self::extract_param_strings(&items, &mut vals);
+            match field_key.to_lowercase().as_str() {
+                "archivo" | "file" | "master" | "src" | "fuente" => {
+                    if let Some(first) = vals.into_iter().next() {
+                        archivo = first;
+                    }
+                }
+                "importar" | "import" | "tokens" | "incluir" => {
+                    importar.extend(vals);
+                }
+                "snapshot" | "respaldo" => {
+                    snapshot = Some(
+                        vals.into_iter()
+                            .next()
+                            .unwrap_or_else(|| "true".to_string()),
+                    );
+                }
+                _ => {}
+            }
+
+            if !self.consume_optional(&Token::Bar) {
+                break;
+            }
+        }
+
+        if archivo.is_empty() {
+            return Err(self.err_at_current("REFERENCIA requiere el campo Archivo[\"...\"]"));
+        }
+
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(
+            StatementKind::Referencia(ReferenciaBlock {
+                archivo,
+                importar,
+                snapshot,
+            }),
+            start,
+        ))
+    }
+
+    fn parse_snapshot(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("SNAPSHOT")?;
+        let mut snapshot = SnapshotBlock::default();
+
+        if self.consume_optional(&Token::Colon) {
+            let is_structured = matches!(self.peek_token(), Token::Identifier(_))
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|st| matches!(st.0, Token::OpenBracket));
+
+            if is_structured {
+                loop {
+                    let field_key = self.expect_identifier()?;
+                    self.expect(&Token::OpenBracket)?;
+                    let mut items = Vec::new();
+                    if !self.check(&Token::CloseBracket) {
+                        loop {
+                            items.push(self.parse_param()?);
+                            if !self.consume_optional(&Token::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Token::CloseBracket)?;
+
+                    match field_key.to_lowercase().as_str() {
+                        "etiqueta" | "label" | "nombre" => {
+                            if let Some(Parametro::String(s) | Parametro::Identifier(s)) =
+                                items.first()
+                            {
+                                snapshot.label = Some(s.clone());
+                            }
+                        }
+                        "estado" | "state" | "vector" => {
+                            let nums: Vec<f64> = items
+                                .iter()
+                                .filter_map(|p| match p {
+                                    Parametro::Number(n) => Some(*n),
+                                    Parametro::Integer(i) => Some(*i as f64),
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Ok(arr) = nums.try_into() {
+                                snapshot.state = Some(arr);
+                            }
+                        }
+                        "topologicos" | "topology" => {
+                            for item in items {
+                                if let Parametro::KeyValue(kv) = item {
+                                    snapshot.topology.push(TopologyItem {
+                                        key: kv.key,
+                                        value: kv.value,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if !self.consume_optional(&Token::Bar) {
+                        break;
+                    }
+                }
+            } else if !self.check(&Token::Semicolon)
+                && !self.check(&Token::Newline)
+                && !self.check_eof()
+            {
+                if let Ok(Parametro::String(s) | Parametro::Identifier(s)) = self.parse_param() {
+                    snapshot.label = Some(s);
+                }
+            }
+        }
+
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Snapshot(snapshot), start))
     }
 
     // ---- Capa 2 ----
@@ -345,8 +797,47 @@ impl Parser {
     fn parse_named_param_bracket(&mut self) -> Result<NamedParam, ParseError> {
         let key = self.expect_identifier()?;
         self.expect(&Token::OpenBracket)?;
-        let value = self.parse_param()?;
+        let raw_value = self.parse_param()?;
         self.expect(&Token::CloseBracket)?;
+
+        let value = match raw_value {
+            Parametro::String(ref s) => {
+                let kl = key.to_lowercase();
+                let is_media_key = matches!(
+                    kl.as_str(),
+                    "imagen"
+                        | "image"
+                        | "foto"
+                        | "audio"
+                        | "sonido"
+                        | "musica"
+                        | "modelo"
+                        | "mesh"
+                        | "base64"
+                        | "binario"
+                        | "media"
+                        | "data"
+                        | "archivo"
+                        | "payload"
+                );
+                if is_media_key || s.trim_start().starts_with("data:") {
+                    let hint = if matches!(kl.as_str(), "imagen" | "image" | "foto") {
+                        Some("image")
+                    } else {
+                        None
+                    };
+                    if let Some(rd) = parse_residuo_data(s, hint) {
+                        Parametro::ResiduoData(rd)
+                    } else {
+                        raw_value
+                    }
+                } else {
+                    raw_value
+                }
+            }
+            other => other,
+        };
+
         Ok(NamedParam { key, value })
     }
 
@@ -604,6 +1095,11 @@ impl Parser {
         self.advance();
         let mut n_cols: Option<u8> = None;
         if self.consume_optional(&Token::Colon) {
+            if self.check(&Token::Integer(0)) {
+                n_cols = Some(self.expect_integer()? as u8);
+                self.consume_optional(&Token::Colon);
+            }
+        } else if self.check(&Token::Integer(0)) {
             n_cols = Some(self.expect_integer()? as u8);
             self.consume_optional(&Token::Colon);
         }
@@ -827,9 +1323,15 @@ fn is_v2_kind(kind: &StatementKind) -> bool {
     matches!(
         kind,
         StatementKind::HeaderField { .. }
+            | StatementKind::Firma(_)
+            | StatementKind::Manifiesto(_)
+            | StatementKind::Composicion(_)
+            | StatementKind::Modulos(_)
             | StatementKind::Invariant(_)
             | StatementKind::Frequencies(_)
             | StatementKind::Topology(_)
+            | StatementKind::Referencia(_)
+            | StatementKind::Snapshot(_)
             | StatementKind::CausalNode(_)
             | StatementKind::CausalOrder(_)
             | StatementKind::Resonance(_)
@@ -1012,6 +1514,135 @@ INVARIANT: Etica >= 0.85"#;
             assert_eq!(c.verb.raw_name, "InventadoXYZ");
         } else {
             panic!("se esperaba Command");
+        }
+    }
+
+    #[test]
+    fn test_residue_image_and_large_base64() {
+        // 1x1 PNG transparente en Base64
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let src = format!(
+            "RIMA: MediaTest\nRESIDUO: Tipo[\"image\"] | Imagen[\"data:image/png;base64,{}\"]",
+            tiny_png_b64
+        );
+        let rima = parse_ok(&src);
+        if let StatementKind::Residue(params) = &rima.statements[0].node {
+            assert_eq!(params.len(), 2);
+            match &params[1].value {
+                Parametro::ResiduoData(rd) => {
+                    assert_eq!(rd.mime_type, "image/png");
+                    assert_eq!(&rd.bytes[0..4], &[0x89, b'P', b'N', b'G']);
+                }
+                other => panic!("se esperaba ResiduoData, obtenido {:?}", other),
+            }
+        } else {
+            panic!("se esperaba Residue");
+        }
+
+        // Validar que strings Base64 > 64KB (128KB) no explotan en lexer/parser
+        let big_b64 = "AAAA".repeat(32_768); // 131,072 chars (> 64KB)
+        let big_src = format!("RESIDUO: Imagen[\"{}\"]", big_b64);
+        let big_rima = parse_ok(&big_src);
+        if let StatementKind::Residue(params) = &big_rima.statements[0].node {
+            match &params[0].value {
+                Parametro::ResiduoData(rd) => assert_eq!(rd.bytes.len(), 98_304),
+                other => panic!("se esperaba ResiduoData >64KB, obtenido {:?}", other),
+            }
+        } else {
+            panic!("se esperaba Residue");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn fuzz_parser_never_panics_on_arbitrary_utf8(ref input in ".*") {
+            let _ = Parser::parse(input);
+        }
+
+        #[test]
+        fn fuzz_parser_and_evaluator_structured_soup(
+            ref input in "[a-zA-Z0-9_:\\[\\]/|\\s\\.\\-@?~#\"']{0,120}"
+        ) {
+            if let Ok(rima) = Parser::parse(input) {
+                let _ = crate::kscript::evaluator::Evaluator::evaluate(&rima);
+            }
+        }
+    }
+
+    #[test]
+    fn test_modulos_block_and_standalone() {
+        let src = r#"
+RIMA: TestModulos
+MODULOS:
+    MODULO: Nombre["Mapa_3D"] | Tipo["3d"] | Lazy[true] | Sandbox[true] | Z[0] | Recurso["map.glb"];
+    MODULO: Nombre["LoginUI"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[1];
+"#;
+        let rima = parse_ok(src);
+        assert_eq!(rima.version, FileVersion::KokoV20);
+        if let StatementKind::Modulos(mods) = &rima.statements[0].node {
+            assert_eq!(mods.len(), 2);
+            assert_eq!(mods[0].nombre, "Mapa_3D");
+            assert_eq!(mods[0].tipo, "3d");
+            assert!(mods[0].lazy);
+            assert!(mods[0].sandbox);
+            assert!(!mods[0].activo);
+            assert_eq!(mods[1].nombre, "LoginUI");
+            assert!(!mods[1].lazy);
+            assert!(mods[1].activo);
+        } else {
+            panic!("se esperaba Modulos");
+        }
+
+        let standalone = parse_ok(
+            r#"MODULO: Nombre["Solo"] | Tipo["image"] | Lazy[true] | Sandbox[false] | Z[-2] | Recurso["bg.png"];"#,
+        );
+        assert_eq!(standalone.version, FileVersion::KokoV20);
+        if let StatementKind::Modulos(mods) = &standalone.statements[0].node {
+            assert_eq!(mods.len(), 1);
+            assert_eq!(mods[0].z, -2);
+            assert!(!mods[0].sandbox);
+        } else {
+            panic!("se esperaba Modulos");
+        }
+    }
+
+    #[test]
+    fn test_referencia_and_snapshot_parsing() {
+        let src = r#"
+RIMA: DesignSystemChild
+SNAPSHOT: "pre_brand";
+REFERENCIA: Archivo["mi_marca.koko"] | Importar["Paleta", "Boton_Pastilla", "Fondo_Glass"];
+REFERENCIA: Archivo["tokens_base.koko"];
+"#;
+        let rima = parse_ok(src);
+        assert_eq!(rima.version, FileVersion::KokoV20);
+        assert_eq!(rima.statements.len(), 3);
+
+        if let StatementKind::Snapshot(snap) = &rima.statements[0].node {
+            assert_eq!(snap.label.as_deref(), Some("pre_brand"));
+        } else {
+            panic!("se esperaba Snapshot");
+        }
+
+        if let StatementKind::Referencia(r) = &rima.statements[1].node {
+            assert_eq!(r.archivo, "mi_marca.koko");
+            assert_eq!(
+                r.importar,
+                vec![
+                    "Paleta".to_string(),
+                    "Boton_Pastilla".to_string(),
+                    "Fondo_Glass".to_string()
+                ]
+            );
+        } else {
+            panic!("se esperaba Referencia granular");
+        }
+
+        if let StatementKind::Referencia(r) = &rima.statements[2].node {
+            assert_eq!(r.archivo, "tokens_base.koko");
+            assert!(r.importar.is_empty());
+        } else {
+            panic!("se esperaba Referencia sin Importar");
         }
     }
 }

@@ -1,0 +1,18 @@
+RIMA: ChildApp_DesignSystem
+
+VERSION: "2.0.0-child-app";
+AUTOR: "Mariano_Leguiza";
+
+MANIFIESTO: Tipo["app"] | Descripcion["Aplicación Hija con Importación Granular desde master_brand.koko"] | Icono["layers"] | Formato["koko-app"];
+
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+
+TOPOLOGICOS: Nombre["Child App"] | Paleta["#e94e5a"] | Fuente["Nunito"];
+REFERENCIA: Archivo["master_brand.koko"] | Importar["Boton_Pastilla"];
+
+RESONANCIA: Vector[0.4000, 0.1500, 0.5000, 0.2000, 0.9500, 0.1000, 0.5280, 0.0800];
+
+PESOS: Topologicos[0.40] | Causales[0.00] | Resonancia[0.60] | Interferencia[0.00];

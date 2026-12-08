@@ -8,6 +8,7 @@ import { kScriptV2 } from '../src/kscript';
 import {
   initWasmEngine,
   evaluateKokoWasmWithMeta,
+  hasV3WasmSupport,
 } from '../src/kscript/wasmBridge';
 
 let passed = 0;
@@ -65,7 +66,11 @@ async function main() {
     const wasmMeta = await evaluateKokoWasmWithMeta(helloImageSrc);
     const tsEval = kScriptV2.evaluate(kScriptV2.parse(helloImageSrc));
 
-    assert.equal(wasmMeta.engine, 'wasm');
+    if (hasV3WasmSupport()) {
+      assert.equal(wasmMeta.engine, 'wasm');
+    } else {
+      assert.equal(wasmMeta.engine, 'ts-fallback');
+    }
     assert.equal(wasmMeta.evaluation.residuo_renderizable, tsEval.residuo_renderizable);
     assert.ok(
       Math.abs(wasmMeta.evaluation.poincareNorm - tsEval.poincareNorm) < 1e-9

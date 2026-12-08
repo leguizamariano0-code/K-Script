@@ -1,15 +1,17 @@
 RIMA: HelloImage_Capa4
 
-VERSION: "2.0.0-capa4";
+VERSION: "2.0.0-media";
 AUTOR: "Mariano_Leguiza";
 
 INVARIANT: Etica >= 0.85;
 INVARIANT: Incertidumbre <= 0.50;
 
-TOPOLOGICOS: Nombre["Residuo Interferencial 8D"] | Genero[Multimedia_Capa4];
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
 
-RESONANCIA: Vector[0.3500, 0.1500, 0.4500, 0.2000, 0.9500, 0.1500, 0.5280, 0.0800];
+TOPOLOGICOS: Nombre["Hello Image Capa 4"] | Genero[Medio_Real] | Paleta["#af9aca"] | Complejidad[0.72];
 
-RESIDUO: Tipo["image"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="];
+RESONANCIA: Vector[0.42, 0.18, 0.48, 0.22, 0.95, 0.15, 0.528, 0.08];
 
-PESOS: Topologicos[0.20] | Causales[0.00] | Resonancia[0.50] | Interferencia[0.30];
+RESIDUO: Tipo["image"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasCX6QAAAABJRU5ErkJggg=="];
+
+PESOS: Topologicos[0.25] | Causales[0.00] | Resonancia[0.55] | Interferencia[0.20];

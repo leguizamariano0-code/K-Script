@@ -10,6 +10,7 @@ import {
   createVerbRef,
   createSubjectRef,
   parseResiduoData,
+  stripFirmaFromKokoSource,
   type Span,
   type Statement,
   type StatementKind,
@@ -23,8 +24,14 @@ import {
   type LayoutMap,
   type LayoutSection,
   type InvariantExpr,
+  type FirmaBlock,
+  type CapaItem,
+  type ModuloItem,
+  type Manifiesto,
   type RelationalOp,
   type TopologyItem,
+  type ReferenciaBlock,
+  type SnapshotBlock,
   type CausalNode,
   type TrajectoryPoint,
   type HarmonicEntry,
@@ -75,7 +82,9 @@ export class ParserV2 {
       }
       throw e;
     }
-    return new ParserV2(tokens).parseProgram();
+    const rima = new ParserV2(tokens).parseProgram();
+    rima.signedPayload = stripFirmaFromKokoSource(input);
+    return rima;
   }
 
   // ---- Programa completo ----
@@ -119,14 +128,29 @@ export class ParserV2 {
         case 'VERSION':
         case 'AUTOR':
         case 'HASH':
-        case 'FIRMA':
           return this.parseHeaderField(start);
+        case 'FIRMA':
+          return this.parseFirma(start);
+        case 'MANIFIESTO':
+          return this.parseManifiesto(start);
+        case 'COMPOSICION':
+          return this.parseComposicion(start);
+        case 'MODULOS':
+          return this.parseModulos(start);
+        case 'MODULO':
+          return this.parseStandaloneModulo(start);
+        case 'CAPA':
+          return this.parseStandaloneCapa(start);
         case 'INVARIANT':
           return this.parseInvariant(start);
         case 'FRECUENCIAS':
           return this.parseFrequencies(start);
         case 'TOPOLOGICOS':
           return this.parseTopology(start);
+        case 'REFERENCIA':
+          return this.parseReferencia(start);
+        case 'SNAPSHOT':
+          return this.parseSnapshot(start);
         case 'CAUSAL':
           return this.parseCausalNode(start);
         case 'ORDEN':
@@ -156,6 +180,379 @@ export class ParserV2 {
     const value = this.parseParam();
     this.consumeOptional('semicolon');
     return spanned<StatementKind>({ kind: 'HeaderField', key, value }, start);
+  }
+
+  private parseFirma(start: Span): Statement {
+    const key = this.expectIdentifier();
+    this.expect('colon');
+
+    // Soportar FIRMA estructurada v2 (`Algoritmo["ML-DSA-44"] | Hash["..."] | Sello["..."]`)
+    // y mantener compatibilidad legacy (`FIRMA: ML-DSA-65-TEST`).
+    const isStructured =
+      this.peekToken().type === 'identifier' &&
+      this.tokens[this.pos + 1]?.token.type === 'openBracket';
+
+    if (!isStructured) {
+      const value = this.parseParam();
+      this.consumeOptional('semicolon');
+      return spanned<StatementKind>({ kind: 'HeaderField', key, value }, start);
+    }
+
+    const firma: FirmaBlock = { algoritmo: '' };
+    while (true) {
+      const fieldKey = this.expectIdentifier();
+      this.expect('openBracket');
+      const param = this.parseParam();
+      this.expect('closeBracket');
+
+      let valStr: string;
+      if (param.kind === 'String' || param.kind === 'Identifier') {
+        valStr = param.value;
+      } else if (param.kind === 'Integer' || param.kind === 'Number') {
+        valStr = String(param.value);
+      } else {
+        throw this.errAtCurrent(`valor inválido para campo '${fieldKey}' en FIRMA`);
+      }
+
+      switch (fieldKey.toLowerCase()) {
+        case 'algoritmo':
+        case 'algorithm':
+        case 'alg':
+          firma.algoritmo = valStr;
+          break;
+        case 'hash':
+        case 'digest':
+        case 'blake3':
+          firma.hash = valStr;
+          break;
+        case 'sello':
+        case 'firma':
+        case 'signature':
+        case 'sig':
+          firma.sello = valStr;
+          break;
+        case 'publickey':
+        case 'public_key':
+        case 'clavepublica':
+        case 'clave_publica':
+        case 'pk':
+          firma.publicKey = valStr;
+          break;
+        default:
+          break;
+      }
+
+      if (!this.consumeOptional('bar')) break;
+    }
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Firma', firma }, start);
+  }
+
+  private parseManifiesto(start: Span): Statement {
+    this.expectKeyword('MANIFIESTO');
+    this.expect('colon');
+
+    const manifiesto: Manifiesto = {};
+    while (true) {
+      const key = this.expectIdentifier();
+      this.expect('openBracket');
+      const param = this.parseParam();
+      this.expect('closeBracket');
+
+      let valStr: string;
+      if (param.kind === 'String' || param.kind === 'Identifier') {
+        valStr = param.value;
+      } else if (param.kind === 'Integer' || param.kind === 'Number') {
+        valStr = String(param.value);
+      } else {
+        throw this.errAtCurrent(`valor inválido para campo '${key}' en MANIFIESTO`);
+      }
+
+      switch (key.toLowerCase()) {
+        case 'tipo':
+        case 'type':
+          manifiesto.tipo = valStr;
+          break;
+        case 'descripcion':
+        case 'descripción':
+        case 'description':
+          manifiesto.descripcion = valStr;
+          break;
+        case 'icono':
+        case 'icon':
+          manifiesto.icono = valStr;
+          break;
+        case 'formato':
+        case 'format':
+        case 'mime':
+          manifiesto.formato = valStr;
+          break;
+        case 'codificacion':
+        case 'codificación':
+        case 'encoding':
+          manifiesto.codificacion = valStr;
+          break;
+        default:
+          break;
+      }
+
+      if (!this.consumeOptional('bar')) break;
+    }
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Manifiesto', manifiesto }, start);
+  }
+
+  private parseComposicion(start: Span): Statement {
+    this.expectKeyword('COMPOSICION');
+    this.expect('colon');
+    this.skipNewlines();
+
+    const capas: CapaItem[] = [];
+    while (true) {
+      this.skipNewlines();
+      if (this.peekIdentifier()?.toUpperCase() !== 'CAPA') {
+        break;
+      }
+      this.expectKeyword('CAPA');
+      this.expect('colon');
+
+      let nombre = 'Capa';
+      let z = 0;
+      let modo = 'normal';
+      let opacidad = 1.0;
+      let recurso = '';
+
+      while (true) {
+        const fieldKey = this.expectIdentifier();
+        this.expect('openBracket');
+        const param = this.parseParam();
+        this.expect('closeBracket');
+
+        let valStr = '';
+        if (param.kind === 'String' || param.kind === 'Identifier') {
+          valStr = param.value;
+        } else if (param.kind === 'Integer' || param.kind === 'Number') {
+          valStr = String(param.value);
+        }
+
+        switch (fieldKey.toLowerCase()) {
+          case 'nombre':
+          case 'name':
+            nombre = valStr;
+            break;
+          case 'z':
+          case 'zindex':
+          case 'depth':
+            z = Number(valStr) || 0;
+            break;
+          case 'modo':
+          case 'blend':
+          case 'blendmode':
+            modo = valStr;
+            break;
+          case 'opacidad':
+          case 'opacity':
+            opacidad = Number(valStr) || 1.0;
+            break;
+          case 'recurso':
+          case 'resource':
+          case 'src':
+          case 'imagen':
+          case 'audio':
+          case 'modelo':
+            recurso = valStr;
+            break;
+          default:
+            break;
+        }
+
+        if (!this.consumeOptional('bar')) break;
+      }
+      this.consumeOptional('semicolon');
+      this.skipNewlines();
+
+      capas.push({ nombre, z, modo, opacidad, recurso });
+    }
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Composicion', capas }, start);
+  }
+
+  private parseModuloFields(): ModuloItem {
+    let nombre = 'Modulo';
+    let tipo = 'app';
+    let lazy = true;
+    let sandbox = true;
+    let z = 0;
+    let recurso = '';
+    let modo: string | undefined;
+
+    while (true) {
+      const fieldKey = this.expectIdentifier();
+      this.expect('openBracket');
+      const param = this.parseParam();
+      this.expect('closeBracket');
+
+      let valStr = '';
+      if (param.kind === 'String' || param.kind === 'Identifier') {
+        valStr = param.value;
+      } else if (param.kind === 'Integer' || param.kind === 'Number') {
+        valStr = String(param.value);
+      }
+
+      const lower = valStr.trim().toLowerCase();
+
+      switch (fieldKey.toLowerCase()) {
+        case 'nombre':
+        case 'name':
+          nombre = valStr;
+          break;
+        case 'tipo':
+        case 'type':
+          tipo = valStr;
+          break;
+        case 'lazy':
+          if (lower === 'false' || lower === '0' || lower === 'no') {
+            lazy = false;
+          } else if (lower === 'true' || lower === '1' || lower === 'si') {
+            lazy = true;
+          }
+          break;
+        case 'sandbox':
+          if (lower === 'false' || lower === '0' || lower === 'no') {
+            sandbox = false;
+          } else if (lower === 'true' || lower === '1' || lower === 'si') {
+            sandbox = true;
+          }
+          break;
+        case 'z':
+        case 'zindex':
+        case 'depth': {
+          const n = Number(valStr);
+          z = Number.isFinite(n) ? Math.trunc(n) : 0;
+          break;
+        }
+        case 'modo':
+        case 'blend':
+        case 'blendmode':
+          modo = valStr;
+          break;
+        case 'recurso':
+        case 'resource':
+        case 'src':
+        case 'imagen':
+        case 'audio':
+        case 'modelo':
+          recurso = valStr;
+          break;
+        default:
+          break;
+      }
+
+      if (!this.consumeOptional('bar')) break;
+    }
+
+    return {
+      nombre,
+      tipo,
+      lazy,
+      sandbox,
+      z,
+      recurso,
+      ...(modo !== undefined ? { modo } : {}),
+    };
+  }
+
+  private parseModulos(start: Span): Statement {
+    this.expectKeyword('MODULOS');
+    this.expect('colon');
+    this.skipNewlines();
+
+    const modulos: ModuloItem[] = [];
+    while (true) {
+      this.skipNewlines();
+      const peekId = this.peekIdentifier()?.toUpperCase();
+      if (peekId !== 'MODULO') {
+        break;
+      }
+      this.expectKeyword('MODULO');
+      this.expect('colon');
+      modulos.push(this.parseModuloFields());
+      this.consumeOptional('semicolon');
+      this.skipNewlines();
+    }
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Modulos', modulos }, start);
+  }
+
+  private parseStandaloneModulo(start: Span): Statement {
+    this.expectKeyword('MODULO');
+    this.expect('colon');
+    const modulo = this.parseModuloFields();
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Modulos', modulos: [modulo] }, start);
+  }
+
+  private parseStandaloneCapa(start: Span): Statement {
+    this.expectKeyword('CAPA');
+    this.expect('colon');
+
+    let nombre = 'Capa';
+    let z = 0;
+    let modo = 'normal';
+    let opacidad = 1.0;
+    let recurso = '';
+
+    while (true) {
+      const fieldKey = this.expectIdentifier();
+      this.expect('openBracket');
+      const param = this.parseParam();
+      this.expect('closeBracket');
+
+      let valStr = '';
+      if (param.kind === 'String' || param.kind === 'Identifier') {
+        valStr = param.value;
+      } else if (param.kind === 'Integer' || param.kind === 'Number') {
+        valStr = String(param.value);
+      }
+
+      switch (fieldKey.toLowerCase()) {
+        case 'nombre':
+        case 'name':
+          nombre = valStr;
+          break;
+        case 'z':
+        case 'zindex':
+        case 'depth':
+          z = Number(valStr) || 0;
+          break;
+        case 'modo':
+        case 'blend':
+        case 'blendmode':
+          modo = valStr;
+          break;
+        case 'opacidad':
+        case 'opacity':
+          opacidad = Number(valStr) || 1.0;
+          break;
+        case 'recurso':
+        case 'resource':
+        case 'src':
+        case 'imagen':
+        case 'audio':
+        case 'modelo':
+          recurso = valStr;
+          break;
+        default:
+          break;
+      }
+
+      if (!this.consumeOptional('bar')) break;
+    }
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>(
+      { kind: 'Composicion', capas: [{ nombre, z, modo, opacidad, recurso }] },
+      start
+    );
   }
 
   private parseInvariant(start: Span): Statement {
@@ -199,6 +596,142 @@ export class ParserV2 {
     const value = this.parseParam();
     this.expect('closeBracket');
     return { key, value };
+  }
+
+  private parseReferencia(start: Span): Statement {
+    this.expectKeyword('REFERENCIA');
+    this.expect('colon');
+
+    let archivo = '';
+    const importar: string[] = [];
+    let snapshot: string | undefined;
+
+    while (true) {
+      const fieldKey = this.expectIdentifier();
+      this.expect('openBracket');
+      const items: Parametro[] = [];
+      if (!this.check('closeBracket')) {
+        while (true) {
+          items.push(this.parseParam());
+          if (!this.consumeOptional('comma')) break;
+        }
+      }
+      this.expect('closeBracket');
+
+      const extractStrings = (params: Parametro[]): string[] => {
+        const out: string[] = [];
+        for (const p of params) {
+          if (p.kind === 'String' || p.kind === 'Identifier') {
+            if (p.value.trim().length > 0) out.push(p.value);
+          } else if (p.kind === 'Array') {
+            out.push(...extractStrings(p.value));
+          } else if (p.kind === 'Integer' || p.kind === 'Number') {
+            out.push(String(p.value));
+          }
+        }
+        return out;
+      };
+
+      const kl = fieldKey.toLowerCase();
+      if (kl === 'archivo' || kl === 'file' || kl === 'master' || kl === 'src' || kl === 'fuente') {
+        const vals = extractStrings(items);
+        if (vals.length > 0) {
+          archivo = vals[0];
+        }
+      } else if (kl === 'importar' || kl === 'import' || kl === 'tokens' || kl === 'incluir') {
+        importar.push(...extractStrings(items));
+      } else if (kl === 'snapshot' || kl === 'respaldo') {
+        const vals = extractStrings(items);
+        snapshot = vals[0] ?? 'true';
+      }
+
+      if (!this.consumeOptional('bar')) break;
+    }
+
+    if (!archivo) {
+      throw this.errAtCurrent(`REFERENCIA requiere el campo Archivo["..."]`);
+    }
+
+    this.consumeOptional('semicolon');
+    const referencia: ReferenciaBlock = {
+      archivo,
+      importar,
+      ...(snapshot !== undefined ? { snapshot } : {}),
+    };
+    return spanned<StatementKind>({ kind: 'Referencia', referencia }, start);
+  }
+
+  private parseSnapshot(start: Span): Statement {
+    this.expectKeyword('SNAPSHOT');
+    const snapshot: SnapshotBlock = {};
+
+    if (this.consumeOptional('colon')) {
+      const isStructured =
+        this.peekToken().type === 'identifier' &&
+        this.tokens[this.pos + 1]?.token.type === 'openBracket';
+
+      if (isStructured) {
+        while (true) {
+          const fieldKey = this.expectIdentifier();
+          this.expect('openBracket');
+          const items: Parametro[] = [];
+          if (!this.check('closeBracket')) {
+            while (true) {
+              items.push(this.parseParam());
+              if (!this.consumeOptional('comma')) break;
+            }
+          }
+          this.expect('closeBracket');
+
+          const kl = fieldKey.toLowerCase();
+          if (kl === 'etiqueta' || kl === 'label' || kl === 'nombre') {
+            const first = items[0];
+            if (first && (first.kind === 'String' || first.kind === 'Identifier')) {
+              snapshot.label = first.value;
+            }
+          } else if (kl === 'estado' || kl === 'state' || kl === 'vector') {
+            const nums: number[] = [];
+            for (const item of items) {
+              if (item.kind === 'Number' || item.kind === 'Integer') {
+                nums.push(item.value);
+              }
+            }
+            if (nums.length === 8) {
+              snapshot.state = [
+                nums[0],
+                nums[1],
+                nums[2],
+                nums[3],
+                nums[4],
+                nums[5],
+                nums[6],
+                nums[7],
+              ];
+            }
+          } else if (kl === 'topologicos' || kl === 'topology') {
+            const topoItems: TopologyItem[] = [];
+            for (const item of items) {
+              if (item.kind === 'KeyValue') {
+                topoItems.push({ key: item.value.key, value: item.value.value });
+              }
+            }
+            if (topoItems.length > 0) {
+              snapshot.topology = topoItems;
+            }
+          }
+
+          if (!this.consumeOptional('bar')) break;
+        }
+      } else if (!this.check('semicolon') && !this.check('newline') && !this.checkEof()) {
+        const param = this.parseParam();
+        if (param.kind === 'String' || param.kind === 'Identifier') {
+          snapshot.label = param.value;
+        }
+      }
+    }
+
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Snapshot', snapshot }, start);
   }
 
   // ---- Capa 2 ----
@@ -362,10 +895,17 @@ export class ParserV2 {
         kl === 'imagen' ||
         kl === 'image' ||
         kl === 'foto' ||
+        kl === 'audio' ||
+        kl === 'sonido' ||
+        kl === 'musica' ||
+        kl === 'modelo' ||
+        kl === 'mesh' ||
         kl === 'base64' ||
         kl === 'binario' ||
         kl === 'media' ||
-        kl === 'data';
+        kl === 'data' ||
+        kl === 'archivo' ||
+        kl === 'payload';
       if (isMediaKey || rawValue.value.trimStart().startsWith('data:')) {
         const hint =
           kl === 'imagen' || kl === 'image' || kl === 'foto' ? 'image' : undefined;
@@ -824,9 +1364,15 @@ export class ParserV2 {
 function isV2Kind(kind: StatementKind): boolean {
   switch (kind.kind) {
     case 'HeaderField':
+    case 'Firma':
+    case 'Manifiesto':
+    case 'Composicion':
+    case 'Modulos':
     case 'Invariant':
     case 'Frequencies':
     case 'Topology':
+    case 'Referencia':
+    case 'Snapshot':
     case 'CausalNode':
     case 'CausalOrder':
     case 'Resonance':

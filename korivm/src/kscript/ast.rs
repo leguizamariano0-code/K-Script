@@ -144,6 +144,350 @@ pub enum Parametro {
         left: Box<Parametro>,
         right: Box<Parametro>,
     },
+    /// Datos binarios / Base64 de Capa 4 (Residuo Interferencial)
+    ResiduoData(ResiduoData),
+}
+
+/// Datos multimedia/binarios decodificados desde Capa 4 (`RESIDUO`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResiduoData {
+    pub mime_type: String,
+    pub base64: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Decodifica una cadena Base64 estándar o URL-safe (ignorando espacios/saltos de línea).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    let mut pad_count = 0usize;
+
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        }
+        if b == b'=' {
+            pad_count += 1;
+            continue;
+        }
+        if pad_count > 0 {
+            return Err("carácter Base64 después de padding '='".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("carácter Base64 inválido: 0x{:02x}", b)),
+        };
+        vals.push(v);
+    }
+
+    if vals.len() % 4 == 1 {
+        return Err("longitud Base64 inválida".to_string());
+    }
+
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        i += 4;
+    }
+
+    match vals.len() - i {
+        2 => {
+            let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+            out.push(((n >> 16) & 0xFF) as u8);
+        }
+        3 => {
+            let n = ((vals[i] as u32) << 18)
+                | ((vals[i + 1] as u32) << 12)
+                | ((vals[i + 2] as u32) << 6);
+            out.push(((n >> 16) & 0xFF) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        _ => {}
+    }
+
+    Ok(out)
+}
+
+/// Codifica bytes en Base64 estándar con padding `=`.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// Verifica si la codificación declarada en `MANIFIESTO` utiliza compresión gzip.
+pub fn is_gzip_codificacion(codificacion: Option<&str>) -> bool {
+    let Some(raw) = codificacion else {
+        return false;
+    };
+    let norm = raw.trim().to_lowercase();
+    norm == "gzip" || norm == "gzip+base64" || norm == "gzip-base64"
+}
+
+/// Comprime bytes usando gzip estándar (pure-Rust miniz_oxide backend).
+pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(input)
+        .map_err(|e| format!("error comprimiendo gzip: {}", e))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("error finalizando gzip: {}", e))
+}
+
+/// Descomprime bytes gzip estándar a su payload binario original.
+pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(input);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("flujo gzip corrupto o inválido: {}", e))?;
+    Ok(out)
+}
+
+/// Extrae el contenido canónico sin la línea/bloque `FIRMA:` para hash BLAKE3 y firma ML-DSA-44.
+/// Garantiza paridad bit-a-bit entre Rust y TypeScript independientemente de CRLF/LF o espacios finales.
+pub fn strip_firma_from_koko_source(source: &str) -> String {
+    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+
+    for line in normalized.split('\n') {
+        let mut is_firma_line = false;
+        if !in_double && !in_single {
+            let trimmed = line.trim_start();
+            if let Some(prefix) = trimmed.get(..5) {
+                if prefix.eq_ignore_ascii_case("FIRMA") {
+                    let rest = trimmed[5..].trim_start();
+                    if rest.starts_with(':') {
+                        is_firma_line = true;
+                    }
+                }
+            }
+        }
+
+        // Actualizar tracking de strings multiline con escapes
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && (in_double || in_single) {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+            } else if ch == '\'' && !in_double {
+                in_single = !in_single;
+            }
+        }
+
+        if !is_firma_line {
+            kept_lines.push(line);
+        }
+    }
+
+    kept_lines.join("\n").trim().to_string()
+}
+
+/// Detecta MIME type de imagen a partir de magic bytes.
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    let trimmed = std::str::from_utf8(bytes)
+        .ok()
+        .map(|s| s.trim_start())
+        .unwrap_or("");
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+/// Detecta MIME type de audio a partir de magic bytes (RIFF/WAV, OggS, ID3/FFFB MP3).
+pub fn sniff_audio_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x52, 0x49, 0x46, 0x46])
+        && !(bytes.len() >= 12 && &bytes[8..12] == b"WEBP")
+    {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(&[0x4F, 0x67, 0x67, 0x53]) {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(&[0x49, 0x44, 0x33])
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1], 0xFB | 0xF3 | 0xF2 | 0xFA))
+    {
+        return Some("audio/mpeg");
+    }
+    None
+}
+
+/// Detecta MIME type de modelos 3D a partir de magic bytes (GLB "glTF", glTF JSON, Wavefront OBJ "v "/"f " o firma legacy "Obj\0").
+pub fn sniff_3d_mime(bytes: &[u8]) -> Option<&'static str> {
+    // glTF binario (.glb): 67 6C 54 46 ("glTF")
+    if bytes.starts_with(&[0x67, 0x6C, 0x54, 0x46]) {
+        return Some("model/gltf-binary");
+    }
+    // Firma sintética legacy para OBJ binario ("Obj\0")
+    if bytes.starts_with(&[0x4F, 0x62, 0x6A, 0x00]) {
+        return Some("model/obj");
+    }
+    // Inspectar primeros bytes como texto UTF-8 para glTF JSON o Wavefront OBJ ("v " / "f ")
+    let sample_len = bytes.len().min(4096);
+    if let Ok(text) = std::str::from_utf8(&bytes[..sample_len]) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{')
+            && trimmed.contains("\"asset\"")
+            && (trimmed.contains("\"scenes\"")
+                || trimmed.contains("\"nodes\"")
+                || trimmed.contains("\"meshes\"")
+                || trimmed.contains("\"buffers\""))
+        {
+            return Some("model/gltf+json");
+        }
+        let has_obj_geo = text.lines().any(|raw_line| {
+            let line = raw_line.trim_start();
+            if let Some(rest) = line.strip_prefix("v ") {
+                let r = rest.trim_start();
+                r.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+')
+            } else if let Some(rest) = line.strip_prefix("f ") {
+                let r = rest.trim_start();
+                r.starts_with(|c: char| c.is_ascii_digit())
+            } else {
+                false
+            }
+        });
+        if has_obj_geo {
+            return Some("model/obj");
+        }
+    }
+    None
+}
+
+/// Verifica que los primeros bytes (Magic Bytes) coincidan con el `Tipo` del Manifiesto.
+/// Retorna `Some(true)` si coincide, `Some(false)` si hay mismatch, o `None` si el tipo
+/// no exige firma binaria específica.
+pub fn matches_magic_bytes(tipo: &str, bytes: &[u8]) -> Option<bool> {
+    let t = tipo.trim().to_lowercase();
+    if t == "image" || t.starts_with("image/") {
+        let is_png = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
+        let is_jpg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+        let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+        let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+        let is_bmp = bytes.starts_with(b"BM");
+        Some(is_png || is_jpg || is_gif || is_webp || is_bmp)
+    } else if t == "audio" || t.starts_with("audio/") {
+        Some(sniff_audio_mime(bytes).is_some())
+    } else if t == "3d" || t.starts_with("model/") {
+        Some(sniff_3d_mime(bytes).is_some())
+    } else {
+        None
+    }
+}
+
+/// Intenta interpretar un string o Data URL (`data:<mime>;base64,...`) como `ResiduoData`.
+pub fn parse_residuo_data(raw: &str, hint_mime: Option<&str>) -> Option<ResiduoData> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (parsed_mime, raw_b64) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(";base64,")?;
+        (Some(meta.trim()), payload)
+    } else {
+        (None, trimmed)
+    };
+
+    let clean_b64: String = raw_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if clean_b64.is_empty() {
+        return None;
+    }
+
+    let bytes = decode_base64(&clean_b64).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let resolved_mime = if let Some(m) = parsed_mime.filter(|s| !s.is_empty()) {
+        m.to_string()
+    } else if let Some(h) = hint_mime.filter(|s| s.contains('/')) {
+        h.to_string()
+    } else if let Some(sniffed) = sniff_image_mime(&bytes) {
+        sniffed.to_string()
+    } else if let Some(sniffed_audio) = sniff_audio_mime(&bytes) {
+        sniffed_audio.to_string()
+    } else if let Some(sniffed_3d) = sniff_3d_mime(&bytes) {
+        sniffed_3d.to_string()
+    } else if hint_mime.is_some_and(|s| s.eq_ignore_ascii_case("audio")) {
+        "audio/wav".to_string()
+    } else if hint_mime.is_some_and(|s| s.eq_ignore_ascii_case("3d")) {
+        "model/gltf-binary".to_string()
+    } else if hint_mime.is_some_and(|s| s.eq_ignore_ascii_case("image")) {
+        "image/png".to_string()
+    } else {
+        "application/octet-stream".to_string()
+    };
+
+    Some(ResiduoData {
+        mime_type: resolved_mime,
+        base64: clean_b64,
+        bytes,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,11 +632,79 @@ pub struct InvariantExpr {
     pub value: f64,
 }
 
+/// Manifiesto semántico de identidad, accesibilidad y seguridad en Capa 0 (`MANIFIESTO`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Manifiesto {
+    pub tipo: Option<String>,
+    pub descripcion: Option<String>,
+    pub icono: Option<String>,
+    pub formato: Option<String>,
+    pub codificacion: Option<String>,
+}
+
+/// Sello criptográfico post-cuántico en Capa 0 (`FIRMA`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FirmaBlock {
+    pub algoritmo: String,
+    pub hash: Option<String>,
+    pub sello: Option<String>,
+    pub public_key: Option<String>,
+}
+
+/// Capa individual dentro de una COMPOSICION:
+/// CAPA: Nombre["Fondo"] | Z[-1] | Modo["multiply"] | Opacidad[1.0] | Recurso["..."]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapaItem {
+    pub nombre: String,
+    pub z: i32,
+    pub modo: String,
+    pub opacidad: f64,
+    pub recurso: String,
+}
+
+/// Módulo independiente con soporte Lazy Loading y Sandbox:
+/// MODULO: Nombre["Mapa_3D"] | Tipo["3d"] | Lazy[true] | Sandbox[true] | Z[0] | Recurso["..."]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuloItem {
+    pub nombre: String,
+    pub tipo: String,
+    pub lazy: bool,
+    pub sandbox: bool,
+    pub z: i32,
+    pub recurso: String,
+    pub modo: Option<String>,
+    pub activo: bool,
+}
+
 /// Item topológico de la Capa 1: `Nombre[Hello World]`
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopologyItem {
     pub key: String,
     pub value: Parametro,
+}
+
+/// Bloque de referencia a un Design System maestro en Capa 1 (`REFERENCIA:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReferenciaBlock {
+    pub archivo: String,
+    pub importar: Vec<String>,
+    pub snapshot: Option<String>,
+}
+
+/// Resultado de una referencia de Design System evaluada.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReferenciaResult {
+    pub archivo: String,
+    pub importar: Vec<String>,
+    pub imported_keys: Vec<String>,
+}
+
+/// Bloque de snapshot explícito de estado 8D y TOPOLOGICOS (`SNAPSHOT:`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SnapshotBlock {
+    pub label: Option<String>,
+    pub state: Option<[f64; 8]>,
+    pub topology: Vec<TopologyItem>,
 }
 
 /// Nodo del grafo causal (Capa 2).
@@ -363,6 +775,14 @@ pub enum StatementKind {
     // ---- Koko v2.0 — Capa 0 ----
     /// `VERSION: "2.0.0"` / `AUTOR: ...` / `HASH: ...` / `FIRMA: ...`
     HeaderField { key: String, value: Parametro },
+    /// `FIRMA: Algoritmo["ML-DSA-44"] | Hash["blake3:..."] | Sello["..."]`
+    Firma(FirmaBlock),
+    /// `MANIFIESTO: Tipo["image"] | Descripcion["..."] | Icono["..."] | Formato["png"]`
+    Manifiesto(Manifiesto),
+    /// `COMPOSICION: CAPA: Nombre["..."] | Z[0] | Modo["normal"] | Opacidad[1.0] | Recurso["..."]`
+    Composicion(Vec<CapaItem>),
+    /// `MODULOS: MODULO: Nombre["..."] | Tipo["3d"] | Lazy[true] | Sandbox[true] | Z[0] | Recurso["..."]`
+    Modulos(Vec<ModuloItem>),
     /// `INVARIANT: Etica >= 0.85`
     Invariant(InvariantExpr),
     /// `FRECUENCIAS: 174 | 285 | ...`
@@ -371,6 +791,10 @@ pub enum StatementKind {
     // ---- Koko v2.0 — Capa 1 ----
     /// `TOPOLOGICOS: Nombre[...] | Genero[...] | ...`
     Topology(Vec<TopologyItem>),
+    /// `REFERENCIA: Archivo["mi_marca.koko"] | Importar["Paleta", "Boton_Pastilla"]`
+    Referencia(ReferenciaBlock),
+    /// `SNAPSHOT: ...`
+    Snapshot(SnapshotBlock),
 
     // ---- Koko v2.0 — Capa 2 ----
     /// `CAUSAL: NODO_00_Semilla[...]`
@@ -409,6 +833,8 @@ pub struct Rima {
     pub statements: Vec<Statement>,
     /// Versión detectada: K-Script v1.1, .koko v2.0, o mixto.
     pub version: FileVersion,
+    /// Contenido canónico sin la línea `FIRMA:` (usado para verificar integridad BLAKE3 + ML-DSA-44).
+    pub signed_payload: Option<String>,
 }
 
 /// Versión del archivo fuente.
@@ -426,6 +852,7 @@ impl Rima {
             name: name.into(),
             statements: Vec::new(),
             version: FileVersion::Unknown,
+            signed_payload: None,
         }
     }
 

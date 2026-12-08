@@ -1,0 +1,45 @@
+{
+  "id": "/",
+  "name": "Kori Neural OS — K-Script Studio",
+  "short_name": "Kori Studio",
+  "description": "Visor y estudio universal nativo para contenedores .koko v2.0 (Imagen, Audio, 3D, Capas, Módulos y Design System).",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#e3e0d2",
+  "theme_color": "#af9aca",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "/?file=",
+      "accept": {
+        "application/koko": [".koko"]
+      }
+    }
+  ]
+}

@@ -8,12 +8,31 @@ import type {
   Command,
   Parametro,
   InvariantExpr,
+  FirmaBlock,
+  CapaItem,
+  ModuloItem,
+  Manifiesto,
+  ReferenciaBlock,
+  ReferenciaResult,
+  SnapshotBlock,
   WeightsBlock,
   Vector8,
   LayoutSection,
 } from './ast';
-import { parseResiduoData, sniffImageMime, validateWeightsSum } from './ast';
+import {
+  decodeBase64,
+  encodeBase64,
+  matchesMagicBytes,
+  parseResiduoData,
+  sniff3dMime,
+  sniffAudioMime,
+  sniffImageMime,
+  validateWeightsSum,
+} from './ast';
 import { KSCRIPT_VERBS } from './dictionary';
+import { MLDSA44Engine, Blake3 } from '../koko/crypto';
+import { ParserV2 } from './parserV2';
+import { decompressBytesGzipSync, isGzipCodificacion } from '../lib/kokoCompression';
 
 // ============================================================================
 // VALORES
@@ -59,6 +78,11 @@ export type EvalErrorDetail =
   | { kind: 'PoincareViolation'; norm: number }
   | { kind: 'EthicsFloorViolation'; floor: number; actual: number }
   | { kind: 'WeightsInvalid'; message: string }
+  | { kind: 'ManifestMismatch'; expected: string; actual?: string }
+  | { kind: 'MagicBytesMismatch'; tipo: string }
+  | { kind: 'InvalidCompression'; reason: string }
+  | { kind: 'InvalidSignature'; reason: string }
+  | { kind: 'ReferenceNotFound'; archivo: string }
   | { kind: 'NotImplemented'; verb: string; subject: string }
   | { kind: 'UnknownVerb'; verb: string }
   | { kind: 'Other'; message: string };
@@ -73,6 +97,18 @@ function formatEvalError(d: EvalErrorDetail): string {
       return `piso ético ${d.floor.toFixed(2)} violado (actual: ${d.actual.toFixed(2)})`;
     case 'WeightsInvalid':
       return `pesos inválidos: ${d.message}`;
+    case 'ManifestMismatch':
+      return d.actual !== undefined
+        ? `inconsistencia de seguridad: MANIFIESTO declara Tipo["${d.expected}"] pero RESIDUO tiene Tipo["${d.actual}"]`
+        : `inconsistencia de seguridad: MANIFIESTO declara Tipo["${d.expected}"] pero RESIDUO no declara Tipo`;
+    case 'MagicBytesMismatch':
+      return `Magic Bytes mismatch: el archivo no es un ${d.tipo} válido`;
+    case 'InvalidCompression':
+      return `Compresión inválida: ${d.reason}`;
+    case 'InvalidSignature':
+      return `Archivo adulterado o firma inválida (${d.reason})`;
+    case 'ReferenceNotFound':
+      return `referencia a Design System no encontrada: '${d.archivo}'`;
     case 'NotImplemented':
       return `verbo '${d.verb}' sobre sujeto '${d.subject}' no implementado en MVP`;
     case 'UnknownVerb':
@@ -105,6 +141,50 @@ export type LayoutTree =
       cells: Array<{ label: string; value: Value; weight?: number }>;
     };
 
+export interface SnapshotRecord {
+  label?: string;
+  state: Vector8;
+  topology: Map<string, Parametro>;
+  referencia?: ReferenciaResult;
+  referencias: ReferenciaResult[];
+}
+
+export interface EvaluateOptions {
+  expectedPublicKey?: Uint8Array;
+  references?: Record<string, string>;
+}
+
+const DEFAULT_MASTER_BRAND_KOKO = `RIMA: MasterBrand_DesignSystem
+VERSION: "2.0.0-design-system";
+AUTOR: "Mariano_Leguiza";
+MANIFIESTO: Tipo["design-system"] | Descripcion["Sistema de Diseño Maestro Koko (Paleta, Fuente, Boton_Pastilla, Fondo_Glass)"] | Icono["layers"] | Formato["koko-ds"];
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+TOPOLOGICOS: Paleta["#af9aca"] | Fuente["Inter"] | Boton_Pastilla["border-radius: 9999px; background: #af9aca; color: #ffffff; padding: 8px 18px; font-weight: 700"] | Fondo_Glass["background: rgba(255, 255, 255, 0.85); backdrop-filter: blur(12px); border: 1px solid rgba(175, 154, 202, 0.40)"];
+RESONANCIA: Vector[0.4500, 0.2000, 0.5000, 0.2500, 0.9600, 0.4000, 0.5280, 0.0600];
+PESOS: Topologicos[0.50] | Causales[0.00] | Resonancia[0.50] | Interferencia[0.00];
+`;
+
+const CUSTOM_DESIGN_SYSTEM_REGISTRY = new Map<string, string>([
+  ['master_brand.koko', DEFAULT_MASTER_BRAND_KOKO],
+  ['mi_marca.koko', DEFAULT_MASTER_BRAND_KOKO],
+]);
+
+export function registerDesignSystem(archivo: string, source: string): void {
+  const clean = archivo.trim();
+  if (!clean) return;
+  CUSTOM_DESIGN_SYSTEM_REGISTRY.set(clean, source);
+  const base = clean.split(/[\\/]/).pop();
+  if (base) {
+    CUSTOM_DESIGN_SYSTEM_REGISTRY.set(base, source);
+  }
+}
+
+export function getBuiltinDesignSystems(): Record<string, string> {
+  return Object.fromEntries(CUSTOM_DESIGN_SYSTEM_REGISTRY.entries());
+}
+
 export interface ExecutionContext {
   state: Vector8;
   invariants: InvariantExpr[];
@@ -114,9 +194,34 @@ export interface ExecutionContext {
   variables: Map<string, Value>;
   layout: LayoutSection[];
   layoutTrees: LayoutTree[];
+  manifiesto?: Manifiesto;
+  composicion: CapaItem[];
+  modulos: ModuloItem[];
+  referencia?: ReferenciaResult;
+  referencias: ReferenciaResult[];
+  snapshots: SnapshotRecord[];
+  referencesRegistry: Map<string, string>;
+  visitedRefs: Set<string>;
+  firma?: FirmaBlock;
+  firmaCount: number;
+  firmaVerificada: boolean;
   residuoRenderizable?: string;
+  residuoAudio?: string;
+  residuo3d?: string;
+  hasResidue: boolean;
+  residueTipo?: string;
+  residueBytes?: Uint8Array;
+  residueDecodeFailed: boolean;
+  compressionStats?: CompressionStats;
   lastResult: Value;
   history: string[];
+}
+
+export interface CompressionStats {
+  codificacion: string;
+  compressedBytes: number;
+  decompressedBytes: number;
+  ratioPct: number;
 }
 
 export function createContext(): ExecutionContext {
@@ -130,7 +235,25 @@ export function createContext(): ExecutionContext {
     variables: new Map(),
     layout: [],
     layoutTrees: [],
+    manifiesto: undefined,
+    composicion: [],
+    modulos: [],
+    referencia: undefined,
+    referencias: [],
+    snapshots: [],
+    referencesRegistry: new Map(CUSTOM_DESIGN_SYSTEM_REGISTRY),
+    visitedRefs: new Set(),
+    firma: undefined,
+    firmaCount: 0,
+    firmaVerificada: false,
     residuoRenderizable: undefined,
+    residuoAudio: undefined,
+    residuo3d: undefined,
+    hasResidue: false,
+    residueTipo: undefined,
+    residueBytes: undefined,
+    residueDecodeFailed: false,
+    compressionStats: undefined,
     lastResult: { kind: 'Null' },
     history: [],
   };
@@ -148,7 +271,20 @@ export interface EvaluationResult {
   weights?: WeightsBlock;
   layout?: LayoutSection[];
   layoutTrees?: LayoutTree[];
+  manifiesto?: Manifiesto;
+  composicion?: CapaItem[];
+  capas?: CapaItem[];
+  modulos?: ModuloItem[];
+  referencia?: ReferenciaResult;
+  referencias?: ReferenciaResult[];
+  snapshotCount?: number;
+  canRollback?: boolean;
+  firma?: FirmaBlock;
+  firmaVerificada?: boolean;
   residuo_renderizable?: string;
+  residuo_audio?: string;
+  residuo_3d?: string;
+  compressionStats?: CompressionStats;
   lastValue: Value;
   history: string[];
 }
@@ -264,21 +400,129 @@ function cloneLayoutSections(sections: LayoutSection[]): LayoutSection[] {
   }));
 }
 
+function cloneParametro(p: Parametro): Parametro {
+  switch (p.kind) {
+    case 'Array':
+      return { kind: 'Array', value: p.value.map(cloneParametro) };
+    case 'KeyValue':
+      return {
+        kind: 'KeyValue',
+        value: { key: p.value.key, value: cloneParametro(p.value.value) },
+      };
+    case 'BinaryOp':
+      return {
+        kind: 'BinaryOp',
+        op: p.op,
+        left: cloneParametro(p.left),
+        right: cloneParametro(p.right),
+      };
+    case 'ResiduoData':
+      return {
+        kind: 'ResiduoData',
+        value: {
+          mimeType: p.value.mimeType,
+          base64: p.value.base64,
+          bytes: new Uint8Array(p.value.bytes),
+        },
+      };
+    default:
+      return { ...p };
+  }
+}
+
+function cloneTopologyMap(map: Map<string, Parametro>): Map<string, Parametro> {
+  const out = new Map<string, Parametro>();
+  for (const [k, v] of map.entries()) {
+    out.set(k, cloneParametro(v));
+  }
+  return out;
+}
+
+function cloneReferenciaResult(r: ReferenciaResult): ReferenciaResult {
+  return {
+    archivo: r.archivo,
+    importar: [...r.importar],
+    importedKeys: [...r.importedKeys],
+  };
+}
+
+function captureSnapshot(ctx: ExecutionContext, label?: string): void {
+  ctx.snapshots.push({
+    ...(label !== undefined ? { label } : {}),
+    state: [...ctx.state] as Vector8,
+    topology: cloneTopologyMap(ctx.topology),
+    ...(ctx.referencia ? { referencia: cloneReferenciaResult(ctx.referencia) } : {}),
+    referencias: ctx.referencias.map(cloneReferenciaResult),
+  });
+  ctx.history.push(
+    `SNAPSHOT${label ? ` (${label})` : ''}: estado 8D y ${ctx.topology.size} topológicos guardados`
+  );
+}
+
+function resolveReferenceSource(ctx: ExecutionContext, archivo: string): string | undefined {
+  const trimmed = archivo.trim();
+  const candidates = [
+    trimmed,
+    trimmed.replace(/^\.\//, '').replace(/^\//, ''),
+    trimmed.split(/[\\/]/).pop() ?? trimmed,
+  ];
+  for (const cand of candidates) {
+    const found = ctx.referencesRegistry.get(cand);
+    if (found !== undefined) return found;
+  }
+  const lowerCandidates = candidates.map((c) => c.toLowerCase());
+  for (const [k, v] of ctx.referencesRegistry.entries()) {
+    const kl = k.toLowerCase();
+    const base = (k.split(/[\\/]/).pop() ?? k).toLowerCase();
+    if (lowerCandidates.includes(kl) || lowerCandidates.includes(base)) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
 // ============================================================================
 // EVALUADOR
 // ============================================================================
 
 export class Evaluator {
-  public static evaluate(rima: Rima): EvaluationResult {
+  public static evaluate(
+    rima: Rima,
+    pkOrOptions?: Uint8Array | EvaluateOptions
+  ): EvaluationResult {
+    const ctx = Evaluator.evaluateToContext(rima, pkOrOptions);
+    return Evaluator.contextToResult(ctx);
+  }
+
+  public static evaluateToContext(
+    rima: Rima,
+    pkOrOptions?: Uint8Array | EvaluateOptions
+  ): ExecutionContext {
+    const expectedPublicKey =
+      pkOrOptions instanceof Uint8Array ? pkOrOptions : pkOrOptions?.expectedPublicKey;
+    const extraRefs =
+      pkOrOptions && !(pkOrOptions instanceof Uint8Array) ? pkOrOptions.references : undefined;
+
     const ctx = createContext();
+    if (extraRefs) {
+      for (const [k, v] of Object.entries(extraRefs)) {
+        ctx.referencesRegistry.set(k, v);
+        const base = k.split(/[\\/]/).pop();
+        if (base) {
+          ctx.referencesRegistry.set(base, v);
+        }
+      }
+    }
 
     // Fase 1: procesar statements declarativos y commands
     for (const stmt of rima.statements) {
       Evaluator.executeStatement(ctx, stmt);
     }
 
-    // Fase 2: validar invariantes constitucionales
+    // Fase 2: validar invariantes constitucionales, Manifiesto <-> Residuo y FIRMA post-cuántica
     Evaluator.validateInvariants(ctx);
+    Evaluator.validateManifiesto(ctx);
+    Evaluator.validateFirma(rima, ctx, expectedPublicKey);
 
     // Fase 3: piso ético global (0.85)
     if (ctx.state[4] < 0.85) {
@@ -297,18 +541,57 @@ export class Evaluator {
       throw new EvalError({ kind: 'PoincareViolation', norm: poincareNorm });
     }
 
+    return ctx;
+  }
+
+  public static contextToResult(ctx: ExecutionContext): EvaluationResult {
+    const poincareNorm = Math.sqrt(
+      ctx.state[0] ** 2 + ctx.state[1] ** 2 + ctx.state[2] ** 2 + ctx.state[3] ** 2
+    );
     return {
-      finalState: ctx.state,
+      finalState: [...ctx.state] as Vector8,
       poincareNorm,
       invariantsPreserved: true,
-      topology: ctx.topology,
+      topology: cloneTopologyMap(ctx.topology),
       weights: ctx.weights,
       ...(ctx.layout.length > 0 ? { layout: ctx.layout } : {}),
       ...(ctx.layoutTrees.length > 0 ? { layoutTrees: ctx.layoutTrees } : {}),
+      ...(ctx.manifiesto ? { manifiesto: ctx.manifiesto } : {}),
+      ...(ctx.composicion.length > 0
+        ? { composicion: ctx.composicion, capas: ctx.composicion }
+        : {}),
+      ...(ctx.modulos.length > 0 ? { modulos: ctx.modulos } : {}),
+      ...(ctx.referencia ? { referencia: cloneReferenciaResult(ctx.referencia) } : {}),
+      ...(ctx.referencias.length > 0
+        ? { referencias: ctx.referencias.map(cloneReferenciaResult) }
+        : {}),
+      snapshotCount: ctx.snapshots.length,
+      canRollback: ctx.snapshots.length > 0,
+      ...(ctx.firma ? { firma: ctx.firma } : {}),
+      firmaVerificada: ctx.firmaVerificada,
       ...(ctx.residuoRenderizable ? { residuo_renderizable: ctx.residuoRenderizable } : {}),
+      ...(ctx.residuoAudio ? { residuo_audio: ctx.residuoAudio } : {}),
+      ...(ctx.residuo3d ? { residuo_3d: ctx.residuo3d } : {}),
+      ...(ctx.compressionStats ? { compressionStats: ctx.compressionStats } : {}),
       lastValue: ctx.lastResult,
-      history: ctx.history,
+      history: [...ctx.history],
     };
+  }
+
+  public static rollback(ctx: ExecutionContext): boolean {
+    const snap = ctx.snapshots.pop();
+    if (!snap) return false;
+
+    for (let i = 0; i < 8; i++) {
+      ctx.state[i] = snap.state[i];
+    }
+    ctx.topology = cloneTopologyMap(snap.topology);
+    ctx.referencia = snap.referencia ? cloneReferenciaResult(snap.referencia) : undefined;
+    ctx.referencias = snap.referencias.map(cloneReferenciaResult);
+    ctx.history.push(
+      `rollback: estado 8D y ${ctx.topology.size} topológicos restaurados${snap.label ? ` desde '${snap.label}'` : ''}`
+    );
+    return true;
   }
 
   // ---- Dispatcher ----
@@ -319,9 +602,72 @@ export class Evaluator {
     switch (node.kind) {
       // ---- Capa 0 ----
       case 'HeaderField':
+        if (node.key.toUpperCase() === 'FIRMA') {
+          ctx.firmaCount += 1;
+        }
         ctx.variables.set(node.key, paramToValue(node.value));
         ctx.history.push(`header ${node.key} = ${paramValueToString(node.value)}`);
         return;
+
+      case 'Firma':
+        ctx.firmaCount += 1;
+        if (!ctx.firma) {
+          ctx.firma = node.firma;
+        }
+        ctx.history.push(`firma declarada: ${node.firma.algoritmo}`);
+        return;
+
+      case 'Manifiesto': {
+        const m = node.manifiesto;
+        ctx.manifiesto = {
+          ...(ctx.manifiesto ?? {}),
+          ...(m.tipo !== undefined ? { tipo: m.tipo } : {}),
+          ...(m.descripcion !== undefined ? { descripcion: m.descripcion } : {}),
+          ...(m.icono !== undefined ? { icono: m.icono } : {}),
+          ...(m.formato !== undefined ? { formato: m.formato } : {}),
+          ...(m.codificacion !== undefined ? { codificacion: m.codificacion } : {}),
+        };
+        if (m.tipo !== undefined) {
+          ctx.variables.set('manifiesto_tipo', { kind: 'String', value: m.tipo });
+        }
+        if (m.descripcion !== undefined) {
+          ctx.variables.set('manifiesto_descripcion', { kind: 'String', value: m.descripcion });
+        }
+        if (m.icono !== undefined) {
+          ctx.variables.set('manifiesto_icono', { kind: 'String', value: m.icono });
+        }
+        if (m.formato !== undefined) {
+          ctx.variables.set('manifiesto_formato', { kind: 'String', value: m.formato });
+        }
+        if (m.codificacion !== undefined) {
+          ctx.variables.set('manifiesto_codificacion', { kind: 'String', value: m.codificacion });
+        }
+        ctx.history.push(`manifiesto: tipo=${m.tipo ?? 'none'}`);
+        return;
+      }
+
+      case 'Composicion':
+        ctx.composicion.push(...node.capas);
+        ctx.composicion.sort((a, b) => a.z - b.z);
+        ctx.history.push(`composicion: ${ctx.composicion.length} capas`);
+        return;
+
+      case 'Modulos': {
+        const initialized: ModuloItem[] = node.modulos.map((m) => ({
+          ...m,
+          activo: !m.lazy,
+          estado: m.lazy ? 'dormido_lazy' : 'activo',
+        }));
+        ctx.modulos.push(...initialized);
+        ctx.modulos.sort((a, b) => a.z - b.z);
+        const activeCount = ctx.modulos.filter((m) => m.activo).length;
+        const lazyCount = ctx.modulos.length - activeCount;
+        const sandboxCount = ctx.modulos.filter((m) => m.sandbox).length;
+        ctx.history.push(
+          `modulos: ${ctx.modulos.length} módulos (${activeCount} activos, ${lazyCount} lazy, ${sandboxCount} sandbox)`
+        );
+        return;
+      }
 
       case 'Invariant':
         ctx.invariants.push(node.invariant);
@@ -345,6 +691,106 @@ export class Evaluator {
         }
         ctx.history.push(`topology: ${node.items.length} items`);
         return;
+
+      case 'Snapshot': {
+        const snap = node.snapshot;
+        const snapshotTopology = cloneTopologyMap(ctx.topology);
+        if (snap.topology && snap.topology.length > 0) {
+          for (const item of snap.topology) {
+            snapshotTopology.set(item.key, cloneParametro(item.value));
+          }
+        }
+        const snapshotState: Vector8 = snap.state ? ([...snap.state] as Vector8) : ([...ctx.state] as Vector8);
+        ctx.snapshots.push({
+          ...(snap.label !== undefined ? { label: snap.label } : {}),
+          state: snapshotState,
+          topology: snapshotTopology,
+          ...(ctx.referencia ? { referencia: cloneReferenciaResult(ctx.referencia) } : {}),
+          referencias: ctx.referencias.map(cloneReferenciaResult),
+        });
+        ctx.history.push(
+          `SNAPSHOT${snap.label ? ` (${snap.label})` : ''}: estado 8D y ${snapshotTopology.size} topológicos guardados`
+        );
+        return;
+      }
+
+      case 'Referencia': {
+        const refBlock: ReferenciaBlock = node.referencia;
+        // 1. Tomar SNAPSHOT del estado actual antes de aplicar la referencia
+        captureSnapshot(ctx, refBlock.snapshot ?? `antes de ${refBlock.archivo}`);
+
+        // 2. Cargar y evaluar el archivo maestro referenciado
+        const refKey = refBlock.archivo.trim().toLowerCase();
+        if (ctx.visitedRefs.has(refKey)) {
+          throw new EvalError({
+            kind: 'Other',
+            message: `referencia circular detectada en Design System '${refBlock.archivo}'`,
+          });
+        }
+
+        const masterSource = resolveReferenceSource(ctx, refBlock.archivo);
+        if (masterSource === undefined) {
+          throw new EvalError({ kind: 'ReferenceNotFound', archivo: refBlock.archivo });
+        }
+
+        ctx.visitedRefs.add(refKey);
+        let masterResult: EvaluationResult;
+        try {
+          const masterRima = ParserV2.parse(masterSource);
+          const masterCtx = createContext();
+          masterCtx.referencesRegistry = ctx.referencesRegistry;
+          masterCtx.visitedRefs = new Set(ctx.visitedRefs);
+          for (const stmt of masterRima.statements) {
+            Evaluator.executeStatement(masterCtx, stmt);
+          }
+          masterResult = Evaluator.contextToResult(masterCtx);
+        } finally {
+          ctx.visitedRefs.delete(refKey);
+        }
+
+        // 3. Filtrar TOPOLOGICOS del maestro según lista Importar (o todos si Importar está vacío/ausente)
+        const importedKeys: string[] = [];
+        if (refBlock.importar.length === 0) {
+          for (const [k, v] of masterResult.topology.entries()) {
+            ctx.topology.set(k, cloneParametro(v));
+            importedKeys.push(k);
+          }
+        } else {
+          for (const requestedKey of refBlock.importar) {
+            let matchedKey: string | undefined;
+            let matchedVal: Parametro | undefined;
+            if (masterResult.topology.has(requestedKey)) {
+              matchedKey = requestedKey;
+              matchedVal = masterResult.topology.get(requestedKey);
+            } else {
+              const reqLower = requestedKey.toLowerCase();
+              for (const [mk, mv] of masterResult.topology.entries()) {
+                if (mk.toLowerCase() === reqLower) {
+                  matchedKey = mk;
+                  matchedVal = mv;
+                  break;
+                }
+              }
+            }
+            if (matchedKey !== undefined && matchedVal !== undefined) {
+              ctx.topology.set(matchedKey, cloneParametro(matchedVal));
+              importedKeys.push(matchedKey);
+            }
+          }
+        }
+
+        const refRes: ReferenciaResult = {
+          archivo: refBlock.archivo,
+          importar: [...refBlock.importar],
+          importedKeys,
+        };
+        ctx.referencia = refRes;
+        ctx.referencias.push(refRes);
+        ctx.history.push(
+          `referencia: ${refBlock.archivo} (importados: ${importedKeys.length > 0 ? importedKeys.join(', ') : 'ninguno'})`
+        );
+        return;
+      }
 
       // ---- Capa 2 ----
       case 'CausalNode':
@@ -395,52 +841,223 @@ export class Evaluator {
 
       // ---- Capa 4 ----
       case 'Residue': {
+        ctx.hasResidue = true;
         let declaredTipo: string | undefined;
         let declaredMime: string | undefined;
+        let residueCodificacion: string | undefined;
 
         for (const p of node.params) {
           const kl = p.key.toLowerCase();
           if ((kl === 'tipo' || kl === 'type') && (p.value.kind === 'String' || p.value.kind === 'Identifier')) {
             declaredTipo = p.value.value.toLowerCase();
+            ctx.residueTipo = p.value.value;
           } else if (
             (kl === 'mime' || kl === 'mimetype' || kl === 'formato') &&
             (p.value.kind === 'String' || p.value.kind === 'Identifier')
           ) {
             declaredMime = p.value.value;
+          } else if (
+            (kl === 'codificacion' || kl === 'codificación' || kl === 'encoding') &&
+            (p.value.kind === 'String' || p.value.kind === 'Identifier')
+          ) {
+            residueCodificacion = p.value.value;
           }
         }
+
+        const activeCodificacion = residueCodificacion ?? ctx.manifiesto?.codificacion;
+        const useGzip = isGzipCodificacion(activeCodificacion);
+
+        const META_KEYS = new Set([
+          'tipo',
+          'type',
+          'mime',
+          'mimetype',
+          'formato',
+          'codificacion',
+          'codificación',
+          'encoding',
+          'descripcion',
+          'icono',
+          'nombre',
+          'algoritmo',
+          'mascara',
+          'blend',
+          'opacidad',
+          'normaruido',
+          'lyapunov',
+          'limiteentropia',
+        ]);
 
         for (const p of node.params) {
           ctx.variables.set(`residue_${p.key}`, paramToValue(p.value));
           const kl = p.key.toLowerCase();
-          const rd =
-            p.value.kind === 'ResiduoData'
-              ? p.value.value
-              : p.value.kind === 'String' &&
-                  declaredTipo &&
-                  (declaredTipo === 'image' || declaredTipo.startsWith('image/'))
-                ? parseResiduoData(p.value.value, declaredMime ?? 'image')
-                : null;
+          let rd = null;
+          if (p.value.kind === 'ResiduoData') {
+            rd = p.value.value;
+          } else if (p.value.kind === 'String' && !META_KEYS.has(kl)) {
+            rd = parseResiduoData(p.value.value, declaredMime ?? declaredTipo);
+            if (!rd) {
+              ctx.residueDecodeFailed = true;
+            }
+          }
+
+          if (rd && rd.bytes.length > 0 && useGzip) {
+            const compressedBytes = rd.bytes.length;
+            let decompressed: Uint8Array;
+            try {
+              decompressed = decompressBytesGzipSync(rd.bytes);
+            } catch (err) {
+              throw new EvalError({
+                kind: 'InvalidCompression',
+                reason: `error al descomprimir RESIDUO gzip: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            }
+            if (decompressed.length === 0) {
+              throw new EvalError({
+                kind: 'InvalidCompression',
+                reason: 'flujo gzip descomprimido vacío',
+              });
+            }
+            const decompressedBytes = decompressed.length;
+            const ratioPct =
+              decompressedBytes > 0
+                ? Number((((decompressedBytes - compressedBytes) / decompressedBytes) * 100).toFixed(1))
+                : 0;
+            const updatedMime =
+              rd.mimeType === 'application/gzip' ||
+              rd.mimeType === 'application/x-gzip' ||
+              rd.mimeType === 'application/octet-stream'
+                ? sniffImageMime(decompressed) ??
+                  sniffAudioMime(decompressed) ??
+                  sniff3dMime(decompressed) ??
+                  rd.mimeType
+                : rd.mimeType;
+            const decompressedB64 = encodeBase64(decompressed);
+            ctx.compressionStats = {
+              codificacion: activeCodificacion ?? 'gzip+base64',
+              compressedBytes,
+              decompressedBytes,
+              ratioPct,
+            };
+            ctx.history.push(
+              `residue gunzip: ${compressedBytes} -> ${decompressedBytes} bytes (${ratioPct.toFixed(1)}%)`
+            );
+            rd = {
+              mimeType: updatedMime,
+              base64: decompressedB64,
+              bytes: decompressed,
+            };
+          }
 
           if (rd && rd.bytes.length > 0) {
-            const isImageHint =
+            if (!ctx.residueBytes) {
+              ctx.residueBytes = rd.bytes;
+            }
+            const isAudioHint =
               (declaredTipo !== undefined &&
+                (declaredTipo === 'audio' ||
+                  declaredTipo === 'sonido' ||
+                  declaredTipo === 'musica' ||
+                  declaredTipo === 'música' ||
+                  declaredTipo.startsWith('audio/'))) ||
+              kl === 'audio' ||
+              kl === 'sonido' ||
+              kl === 'musica' ||
+              rd.mimeType.startsWith('audio/') ||
+              sniffAudioMime(rd.bytes) !== null;
+
+            const is3dHint =
+              !isAudioHint &&
+              ((declaredTipo !== undefined &&
+                (declaredTipo === '3d' ||
+                  declaredTipo === 'modelo' ||
+                  declaredTipo === 'modelo3d' ||
+                  declaredTipo === 'gltf' ||
+                  declaredTipo === 'glb' ||
+                  declaredTipo === 'obj' ||
+                  declaredTipo.startsWith('model/'))) ||
+                kl === 'modelo' ||
+                kl === 'modelo3d' ||
+                kl === 'mesh' ||
+                kl === 'gltf' ||
+                kl === 'glb' ||
+                kl === 'obj' ||
+                kl === '3d' ||
+                rd.mimeType.startsWith('model/') ||
+                sniff3dMime(rd.bytes) !== null);
+
+            const isImageHint =
+              !isAudioHint &&
+              !is3dHint &&
+              ((declaredTipo !== undefined &&
                 (declaredTipo === 'image' ||
                   declaredTipo === 'imagen' ||
                   declaredTipo === 'foto' ||
                   declaredTipo.startsWith('image/'))) ||
-              kl === 'imagen' ||
-              kl === 'image' ||
-              kl === 'foto' ||
-              rd.mimeType.startsWith('image/') ||
-              sniffImageMime(rd.bytes) !== null;
+                kl === 'imagen' ||
+                kl === 'image' ||
+                kl === 'foto' ||
+                rd.mimeType.startsWith('image/') ||
+                sniffImageMime(rd.bytes) !== null);
 
-            if (isImageHint) {
+            if (isAudioHint) {
+              let finalMime: string;
+              if (declaredMime !== undefined) {
+                if (declaredMime.includes('/')) {
+                  finalMime = declaredMime;
+                } else if (rd.mimeType.startsWith('audio/')) {
+                  finalMime = rd.mimeType;
+                } else {
+                  const m = declaredMime.toLowerCase();
+                  if (m === 'mp3') finalMime = 'audio/mp3';
+                  else if (m === 'mpeg') finalMime = 'audio/mpeg';
+                  else if (m === 'ogg') finalMime = 'audio/ogg';
+                  else if (m === 'wav') finalMime = 'audio/wav';
+                  else finalMime = sniffAudioMime(rd.bytes) ?? 'audio/wav';
+                }
+              } else if (rd.mimeType.startsWith('audio/')) {
+                finalMime = rd.mimeType;
+              } else {
+                finalMime = sniffAudioMime(rd.bytes) ?? 'audio/wav';
+              }
+              ctx.residuoAudio = `data:${finalMime};base64,${rd.base64}`;
+              ctx.history.push(
+                `residue decoded audio: ${finalMime} (${rd.bytes.length} bytes)`
+              );
+            } else if (is3dHint) {
+              let finalMime: string;
+              if (declaredMime !== undefined) {
+                if (declaredMime.includes('/')) {
+                  finalMime = declaredMime;
+                } else if (rd.mimeType.startsWith('model/')) {
+                  finalMime = rd.mimeType;
+                } else {
+                  const m = declaredMime.toLowerCase();
+                  if (m === 'glb' || m === 'gltf-binary') finalMime = 'model/gltf-binary';
+                  else if (m === 'gltf' || m === 'gltf+json') finalMime = 'model/gltf+json';
+                  else if (m === 'obj') finalMime = 'model/obj';
+                  else finalMime = sniff3dMime(rd.bytes) ?? 'model/gltf-binary';
+                }
+              } else if (rd.mimeType.startsWith('model/')) {
+                finalMime = rd.mimeType;
+              } else {
+                finalMime = sniff3dMime(rd.bytes) ?? 'model/gltf-binary';
+              }
+              ctx.residuo3d = `data:${finalMime};base64,${rd.base64}`;
+              ctx.history.push(
+                `residue decoded 3d: ${finalMime} (${rd.bytes.length} bytes)`
+              );
+            } else if (isImageHint) {
               const finalMime =
-                declaredMime ??
-                (rd.mimeType.startsWith('image/')
-                  ? rd.mimeType
-                  : sniffImageMime(rd.bytes) ?? 'image/png');
+                declaredMime !== undefined
+                  ? declaredMime.includes('/')
+                    ? declaredMime
+                    : rd.mimeType.startsWith('image/')
+                      ? rd.mimeType
+                      : `image/${declaredMime.toLowerCase()}`
+                  : rd.mimeType.startsWith('image/')
+                    ? rd.mimeType
+                    : sniffImageMime(rd.bytes) ?? 'image/png';
               ctx.residuoRenderizable = `data:${finalMime};base64,${rd.base64}`;
               ctx.history.push(
                 `residue decoded image: ${finalMime} (${rd.bytes.length} bytes)`
@@ -1168,6 +1785,164 @@ export class Evaluator {
       }
     }
   }
+
+  private static validateManifiesto(ctx: ExecutionContext): void {
+    const expectedRaw = ctx.manifiesto?.tipo;
+    if (expectedRaw === undefined || !ctx.hasResidue) return;
+
+    const expected = expectedRaw.trim().toLowerCase();
+    if (ctx.residueTipo === undefined) {
+      throw new EvalError({
+        kind: 'ManifestMismatch',
+        expected: expectedRaw,
+      });
+    }
+
+    const actual = ctx.residueTipo.trim().toLowerCase();
+    const matches =
+      expected === 'image'
+        ? actual === 'image' || actual.startsWith('image/')
+        : actual === expected;
+
+    if (!matches) {
+      throw new EvalError({
+        kind: 'ManifestMismatch',
+        expected: expectedRaw,
+        actual: ctx.residueTipo,
+      });
+    }
+
+    const magicOk = matchesMagicBytes(expected, ctx.residueBytes ?? new Uint8Array(0));
+    if (magicOk === false) {
+      throw new EvalError({
+        kind: 'MagicBytesMismatch',
+        tipo: expectedRaw,
+      });
+    }
+  }
+
+  private static validateFirma(
+    rima: Rima,
+    ctx: ExecutionContext,
+    expectedPublicKey?: Uint8Array
+  ): void {
+    const firma = ctx.firma;
+    if (!firma) return;
+
+    if (ctx.firmaCount > 1) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'múltiples bloques FIRMA detectados',
+      });
+    }
+
+    if (firma.algoritmo.trim().toUpperCase() !== 'ML-DSA-44') {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: `algoritmo no soportado: '${firma.algoritmo}'`,
+      });
+    }
+
+    const payload = rima.signedPayload;
+    if (payload === undefined) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'contenido canónico firmado no disponible',
+      });
+    }
+
+    const declaredHashRaw = firma.hash?.trim();
+    if (!declaredHashRaw) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'falta campo Hash en FIRMA',
+      });
+    }
+
+    if (declaredHashRaw.slice(0, 7).toLowerCase() !== 'blake3:') {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'Hash debe usar prefijo blake3:',
+      });
+    }
+
+    const declaredHex = declaredHashRaw.slice(7);
+    if (!/^[0-9a-fA-F]{64}$/.test(declaredHex)) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'formato de hash BLAKE3 inválido',
+      });
+    }
+
+    const msgBytes = new TextEncoder().encode(payload);
+    const computedHex = Blake3.hex(msgBytes);
+    if (declaredHex.toLowerCase() !== computedHex.toLowerCase()) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'hash BLAKE3 no coincide con el contenido',
+      });
+    }
+
+    if (!firma.sello) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'falta campo Sello en FIRMA',
+      });
+    }
+    const sigBytes = decodeBase64(firma.sello);
+    if (!sigBytes || sigBytes.length !== 2420) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'Sello Base64 o longitud de firma ML-DSA-44 inválida',
+      });
+    }
+
+    let pkBytes: Uint8Array;
+    if (firma.publicKey) {
+      const decodedPk = decodeBase64(firma.publicKey);
+      if (!decodedPk || decodedPk.length !== 1312) {
+        throw new EvalError({
+          kind: 'InvalidSignature',
+          reason: 'PublicKey Base64 o longitud ML-DSA-44 inválida',
+        });
+      }
+      if (expectedPublicKey) {
+        if (
+          expectedPublicKey.length !== decodedPk.length ||
+          !decodedPk.every((b, i) => b === expectedPublicKey[i])
+        ) {
+          throw new EvalError({
+            kind: 'InvalidSignature',
+            reason: 'PublicKey embebida no coincide con la llave esperada',
+          });
+        }
+      }
+      pkBytes = decodedPk;
+    } else if (expectedPublicKey) {
+      if (expectedPublicKey.length !== 1312) {
+        throw new EvalError({
+          kind: 'InvalidSignature',
+          reason: 'longitud de llave pública esperada inválida',
+        });
+      }
+      pkBytes = expectedPublicKey;
+    } else {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'falta PublicKey para verificar el Sello ML-DSA-44',
+      });
+    }
+
+    if (!MLDSA44Engine.verify(msgBytes, sigBytes, pkBytes)) {
+      throw new EvalError({
+        kind: 'InvalidSignature',
+        reason: 'firma ML-DSA-44 inválida',
+      });
+    }
+
+    ctx.firmaVerificada = true;
+    ctx.history.push('firma verificada: ML-DSA-44 + blake3');
+  }
 }
 
 function invariantValue(ctx: ExecutionContext, inv: InvariantExpr): number | null {
@@ -1198,6 +1973,13 @@ function invariantValue(ctx: ExecutionContext, inv: InvariantExpr): number | nul
 // FACADE
 // ============================================================================
 
-export function evaluate(rima: Rima): EvaluationResult {
-  return Evaluator.evaluate(rima);
+export function evaluate(
+  rima: Rima,
+  pkOrOptions?: Uint8Array | EvaluateOptions
+): EvaluationResult {
+  return Evaluator.evaluate(rima, pkOrOptions);
+}
+
+export function rollback(ctx: ExecutionContext): boolean {
+  return Evaluator.rollback(ctx);
 }

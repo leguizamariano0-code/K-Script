@@ -8,7 +8,10 @@
 
 use crate::kscript::ast::*;
 use crate::kscript::dictionary::KScriptDictionary;
-use std::collections::HashMap;
+use crate::kscript::parser::Parser;
+use fips204::ml_dsa_44::{self, PK_LEN, SIG_LEN};
+use fips204::traits::{SerDes, Verifier};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 // ============================================================================
@@ -50,6 +53,18 @@ pub enum EvalError {
         actual: f64,
     },
     WeightsInvalid(String),
+    ManifestMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
+    MagicBytesMismatch {
+        tipo: String,
+    },
+    InvalidCompression(String),
+    InvalidSignature(String),
+    ReferenceNotFound {
+        archivo: String,
+    },
     NotImplemented {
         verb: String,
         subject: String,
@@ -77,6 +92,32 @@ impl fmt::Display for EvalError {
                 write!(f, "piso ético {:.2} violado (actual: {:.2})", floor, actual)
             }
             EvalError::WeightsInvalid(s) => write!(f, "pesos inválidos: {}", s),
+            EvalError::ManifestMismatch { expected, actual } => match actual {
+                Some(act) => write!(
+                    f,
+                    "inconsistencia de seguridad: MANIFIESTO declara Tipo[\"{}\"] pero RESIDUO tiene Tipo[\"{}\"]",
+                    expected, act
+                ),
+                None => write!(
+                    f,
+                    "inconsistencia de seguridad: MANIFIESTO declara Tipo[\"{}\"] pero RESIDUO no declara Tipo",
+                    expected
+                ),
+            },
+            EvalError::MagicBytesMismatch { tipo } => write!(
+                f,
+                "Magic Bytes mismatch: el archivo no es un {} válido",
+                tipo
+            ),
+            EvalError::InvalidCompression(reason) => {
+                write!(f, "Compresión inválida: {}", reason)
+            }
+            EvalError::InvalidSignature(reason) => {
+                write!(f, "Archivo adulterado o firma inválida ({})", reason)
+            }
+            EvalError::ReferenceNotFound { archivo } => {
+                write!(f, "referencia a Design System no encontrada: '{}'", archivo)
+            }
             EvalError::NotImplemented { verb, subject } => write!(
                 f,
                 "verbo '{}' sobre sujeto '{}' no implementado en MVP",
@@ -94,6 +135,27 @@ impl std::error::Error for EvalError {}
 // CONTEXTO DE EJECUCIÓN
 // ============================================================================
 
+const DEFAULT_MASTER_BRAND_KOKO: &str = r##"RIMA: MasterBrand_DesignSystem
+VERSION: "2.0.0-design-system";
+AUTOR: "Mariano_Leguiza";
+MANIFIESTO: Tipo["design-system"] | Descripcion["Sistema de Diseño Maestro Koko (Paleta, Fuente, Boton_Pastilla, Fondo_Glass)"] | Icono["layers"] | Formato["koko-ds"];
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+TOPOLOGICOS: Paleta["#af9aca"] | Fuente["Inter"] | Boton_Pastilla["border-radius: 9999px; background: #af9aca; color: #ffffff; padding: 8px 18px; font-weight: 700"] | Fondo_Glass["background: rgba(255, 255, 255, 0.85); backdrop-filter: blur(12px); border: 1px solid rgba(175, 154, 202, 0.40)"];
+RESONANCIA: Vector[0.4500, 0.2000, 0.5000, 0.2500, 0.9600, 0.4000, 0.5280, 0.0600];
+PESOS: Topologicos[0.50] | Causales[0.00] | Resonancia[0.50] | Interferencia[0.00];
+"##;
+
+#[derive(Debug, Clone)]
+pub struct SnapshotRecord {
+    pub label: Option<String>,
+    pub state: [f64; 8],
+    pub topology: HashMap<String, Parametro>,
+    pub referencia: Option<ReferenciaResult>,
+    pub referencias: Vec<ReferenciaResult>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionContext {
     /// Estado semántico actual [c, t, s, ch, et, en, res, inc].
@@ -106,20 +168,65 @@ pub struct ExecutionContext {
     pub weights: Option<WeightsBlock>,
     /// Capa 1: invariantes topológicos.
     pub topology: HashMap<String, Parametro>,
+    /// Referencia activa de Design System y pila de snapshots para rollback.
+    pub referencia: Option<ReferenciaResult>,
+    pub referencias: Vec<ReferenciaResult>,
+    pub snapshots: Vec<SnapshotRecord>,
+    pub references_registry: HashMap<String, String>,
+    pub visited_refs: HashSet<String>,
     /// Variables locales (para pipelines, @last, etc.).
     pub variables: HashMap<String, Value>,
     /// Secciones de layout resueltas desde `🗺️[...]` o `•|` / `•-`.
     pub layout: Vec<LayoutSection>,
+    /// Manifiesto semántico opcional en Capa 0.
+    pub manifiesto: Option<Manifiesto>,
+    /// Capas de composición gráfica (COMPOSICION).
+    pub composicion: Vec<CapaItem>,
+    /// Módulos independientes con Lazy Loading y Sandbox (MODULOS / MODULO).
+    pub modulos: Vec<ModuloItem>,
+    /// Bloque FIRMA estructurado en Capa 0.
+    pub firma: Option<FirmaBlock>,
+    pub firma_count: usize,
+    pub firma_verificada: bool,
     /// Data URL renderizable decodificada desde Capa 4 (`RESIDUO`).
     pub residuo_renderizable: Option<String>,
+    /// Data URL de audio decodificada desde Capa 4 (`RESIDUO`).
+    pub residuo_audio: Option<String>,
+    /// Data URL de modelo 3D (GLB/glTF/OBJ) decodificada desde Capa 4 (`RESIDUO`).
+    pub residuo_3d: Option<String>,
+    /// Si se ejecutó algún bloque RESIDUO, qué Tipo declaró y sus bytes decodificados.
+    pub has_residue: bool,
+    pub residue_tipo: Option<String>,
+    pub residue_bytes: Option<Vec<u8>>,
+    pub residue_decode_failed: bool,
+    /// Estadísticas si el residuo fue descomprimido con gzip.
+    pub compression_stats: Option<CompressionStats>,
     /// Resultado del último statement.
     pub last_result: Value,
     /// Historia de ejecución (para debug y tests).
     pub history: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompressionStats {
+    pub codificacion: String,
+    pub compressed_bytes: usize,
+    pub decompressed_bytes: usize,
+    pub ratio_pct: f64,
+}
+
 impl ExecutionContext {
     pub fn new() -> Self {
+        let mut references_registry = HashMap::new();
+        references_registry.insert(
+            "master_brand.koko".to_string(),
+            DEFAULT_MASTER_BRAND_KOKO.to_string(),
+        );
+        references_registry.insert(
+            "mi_marca.koko".to_string(),
+            DEFAULT_MASTER_BRAND_KOKO.to_string(),
+        );
+
         Self {
             // Estado por defecto: cero, salvo ética que arranca en el piso 0.85
             state: [0.0, 0.0, 0.0, 0.0, 0.85, 0.0, 0.5, 0.0],
@@ -129,12 +236,96 @@ impl ExecutionContext {
             ],
             weights: None,
             topology: HashMap::new(),
+            referencia: None,
+            referencias: Vec::new(),
+            snapshots: Vec::new(),
+            references_registry,
+            visited_refs: HashSet::new(),
             variables: HashMap::new(),
             layout: Vec::new(),
+            manifiesto: None,
+            composicion: Vec::new(),
+            modulos: Vec::new(),
+            firma: None,
+            firma_count: 0,
+            firma_verificada: false,
             residuo_renderizable: None,
+            residuo_audio: None,
+            residuo_3d: None,
+            has_residue: false,
+            residue_tipo: None,
+            residue_bytes: None,
+            residue_decode_failed: false,
+            compression_stats: None,
             last_result: Value::Null,
             history: Vec::new(),
         }
+    }
+
+    pub fn capture_snapshot(&mut self, label: Option<String>) {
+        let topo_len = self.topology.len();
+        self.snapshots.push(SnapshotRecord {
+            label: label.clone(),
+            state: self.state,
+            topology: self.topology.clone(),
+            referencia: self.referencia.clone(),
+            referencias: self.referencias.clone(),
+        });
+        match label {
+            Some(l) => self.log(format!(
+                "SNAPSHOT ({}): estado 8D y {} topológicos guardados",
+                l, topo_len
+            )),
+            None => self.log(format!(
+                "SNAPSHOT: estado 8D y {} topológicos guardados",
+                topo_len
+            )),
+        }
+    }
+
+    pub fn rollback(&mut self) -> bool {
+        let Some(snap) = self.snapshots.pop() else {
+            return false;
+        };
+        self.state = snap.state;
+        self.topology = snap.topology;
+        self.referencia = snap.referencia;
+        self.referencias = snap.referencias;
+        let suffix = snap
+            .label
+            .map(|l| format!(" desde '{}'", l))
+            .unwrap_or_default();
+        self.log(format!(
+            "rollback: estado 8D y {} topológicos restaurados{}",
+            self.topology.len(),
+            suffix
+        ));
+        true
+    }
+
+    fn resolve_reference_source(&self, archivo: &str) -> Option<String> {
+        let trimmed = archivo.trim();
+        let stripped = trimmed.trim_start_matches("./").trim_start_matches('/');
+        let base = stripped.rsplit(['/', '\\']).next().unwrap_or(stripped);
+
+        for cand in [trimmed, stripped, base] {
+            if let Some(found) = self.references_registry.get(cand) {
+                return Some(found.clone());
+            }
+        }
+        let cands_lower = [
+            trimmed.to_lowercase(),
+            stripped.to_lowercase(),
+            base.to_lowercase(),
+        ];
+        for (k, v) in &self.references_registry {
+            let kl = k.to_lowercase();
+            let kb = k.rsplit(['/', '\\']).next().unwrap_or(k).to_lowercase();
+            if cands_lower.contains(&kl) || cands_lower.contains(&kb) {
+                return Some(v.clone());
+            }
+        }
+        None
     }
 
     fn log(&mut self, msg: impl Into<String>) {
@@ -169,6 +360,10 @@ impl Default for ExecutionContext {
     }
 }
 
+pub fn rollback(ctx: &mut ExecutionContext) -> bool {
+    ctx.rollback()
+}
+
 // ============================================================================
 // RESULTADO
 // ============================================================================
@@ -181,7 +376,19 @@ pub struct EvaluationResult {
     pub topology: HashMap<String, Parametro>,
     pub weights: Option<WeightsBlock>,
     pub layout: Vec<LayoutSection>,
+    pub manifiesto: Option<Manifiesto>,
+    pub composicion: Vec<CapaItem>,
+    pub modulos: Vec<ModuloItem>,
+    pub referencia: Option<ReferenciaResult>,
+    pub referencias: Vec<ReferenciaResult>,
+    pub snapshot_count: usize,
+    pub can_rollback: bool,
+    pub firma: Option<FirmaBlock>,
+    pub firma_verificada: bool,
     pub residuo_renderizable: Option<String>,
+    pub residuo_audio: Option<String>,
+    pub residuo_3d: Option<String>,
+    pub compression_stats: Option<CompressionStats>,
     pub last_value: Value,
     pub history: Vec<String>,
 }
@@ -195,15 +402,53 @@ pub struct Evaluator;
 impl Evaluator {
     /// Punto de entrada: ejecuta un AST `Rima` completo.
     pub fn evaluate(rima: &Rima) -> Result<EvaluationResult, EvalError> {
+        Self::evaluate_with_public_key(rima, None)
+    }
+
+    /// Ejecuta un AST `Rima` permitiendo pasar una llave pública ML-DSA-44 externa
+    /// (útil cuando `FIRMA:` omite `PublicKey[...]`, o para fijar identidad de autor).
+    pub fn evaluate_with_public_key(
+        rima: &Rima,
+        expected_public_key: Option<&[u8]>,
+    ) -> Result<EvaluationResult, EvalError> {
+        let ctx = Self::evaluate_to_context(rima, expected_public_key, None)?;
+        Ok(Self::context_to_result(&ctx))
+    }
+
+    /// Ejecuta un AST `Rima` con un mapa explícito de archivos `.koko` referenciables.
+    pub fn evaluate_with_references(
+        rima: &Rima,
+        expected_public_key: Option<&[u8]>,
+        references: &HashMap<String, String>,
+    ) -> Result<EvaluationResult, EvalError> {
+        let ctx = Self::evaluate_to_context(rima, expected_public_key, Some(references))?;
+        Ok(Self::context_to_result(&ctx))
+    }
+
+    pub fn evaluate_to_context(
+        rima: &Rima,
+        expected_public_key: Option<&[u8]>,
+        references: Option<&HashMap<String, String>>,
+    ) -> Result<ExecutionContext, EvalError> {
         let mut ctx = ExecutionContext::new();
+        if let Some(refs) = references {
+            for (k, v) in refs {
+                ctx.references_registry.insert(k.clone(), v.clone());
+                if let Some(base) = k.rsplit(['/', '\\']).next() {
+                    ctx.references_registry.insert(base.to_string(), v.clone());
+                }
+            }
+        }
 
         // Fase 1: procesar statements declarativos y comandos
         for stmt in &rima.statements {
             Self::execute_statement(&mut ctx, stmt)?;
         }
 
-        // Fase 2: validar invariantes constitucionales
+        // Fase 2: validar invariantes constitucionales, Manifiesto <-> Residuo y FIRMA post-cuántica
         Self::validate_invariants(&ctx)?;
+        Self::validate_manifiesto(&ctx)?;
+        Self::validate_firma(rima, &mut ctx, expected_public_key)?;
 
         // Fase 3: validar piso ético global (0.85)
         if ctx.state[4] < 0.85 {
@@ -225,17 +470,42 @@ impl Evaluator {
             });
         }
 
-        Ok(EvaluationResult {
+        Ok(ctx)
+    }
+
+    pub fn context_to_result(ctx: &ExecutionContext) -> EvaluationResult {
+        let poincare_norm = (ctx.state[0].powi(2)
+            + ctx.state[1].powi(2)
+            + ctx.state[2].powi(2)
+            + ctx.state[3].powi(2))
+        .sqrt();
+        EvaluationResult {
             final_state: ctx.state,
             poincare_norm,
             invariants_preserved: true,
-            topology: ctx.topology,
-            weights: ctx.weights,
-            layout: ctx.layout,
-            residuo_renderizable: ctx.residuo_renderizable,
+            topology: ctx.topology.clone(),
+            weights: ctx.weights.clone(),
+            layout: ctx.layout.clone(),
+            manifiesto: ctx.manifiesto.clone(),
+            composicion: ctx.composicion.clone(),
+            modulos: ctx.modulos.clone(),
+            referencia: ctx.referencia.clone(),
+            referencias: ctx.referencias.clone(),
+            snapshot_count: ctx.snapshots.len(),
+            can_rollback: !ctx.snapshots.is_empty(),
+            firma: ctx.firma.clone(),
+            firma_verificada: ctx.firma_verificada,
+            residuo_renderizable: ctx.residuo_renderizable.clone(),
+            residuo_audio: ctx.residuo_audio.clone(),
+            residuo_3d: ctx.residuo_3d.clone(),
+            compression_stats: ctx.compression_stats.clone(),
             last_value: ctx.last_result.clone(),
-            history: ctx.history,
-        })
+            history: ctx.history.clone(),
+        }
+    }
+
+    pub fn rollback(ctx: &mut ExecutionContext) -> bool {
+        ctx.rollback()
     }
 
     // ---- Dispatcher ----
@@ -244,9 +514,84 @@ impl Evaluator {
         match &stmt.node {
             // ---- Capa 0 ----
             StatementKind::HeaderField { key, value } => {
+                if key.eq_ignore_ascii_case("FIRMA") {
+                    ctx.firma_count += 1;
+                }
                 ctx.variables
                     .insert(key.clone(), Self::param_to_value(value));
                 ctx.log(format!("header {} = {:?}", key, value));
+            }
+            StatementKind::Firma(f) => {
+                ctx.firma_count += 1;
+                if ctx.firma.is_none() {
+                    ctx.firma = Some(f.clone());
+                }
+                ctx.log(format!("firma declarada: {}", f.algoritmo));
+            }
+            StatementKind::Manifiesto(m) => {
+                let target = ctx.manifiesto.get_or_insert_with(Manifiesto::default);
+                if m.tipo.is_some() {
+                    target.tipo = m.tipo.clone();
+                }
+                if m.descripcion.is_some() {
+                    target.descripcion = m.descripcion.clone();
+                }
+                if m.icono.is_some() {
+                    target.icono = m.icono.clone();
+                }
+                if m.formato.is_some() {
+                    target.formato = m.formato.clone();
+                }
+                if m.codificacion.is_some() {
+                    target.codificacion = m.codificacion.clone();
+                }
+                if let Some(ref v) = m.tipo {
+                    ctx.variables
+                        .insert("manifiesto_tipo".into(), Value::String(v.clone()));
+                }
+                if let Some(ref v) = m.descripcion {
+                    ctx.variables
+                        .insert("manifiesto_descripcion".into(), Value::String(v.clone()));
+                }
+                if let Some(ref v) = m.icono {
+                    ctx.variables
+                        .insert("manifiesto_icono".into(), Value::String(v.clone()));
+                }
+                if let Some(ref v) = m.formato {
+                    ctx.variables
+                        .insert("manifiesto_formato".into(), Value::String(v.clone()));
+                }
+                if let Some(ref v) = m.codificacion {
+                    ctx.variables
+                        .insert("manifiesto_codificacion".into(), Value::String(v.clone()));
+                }
+                ctx.log(format!(
+                    "manifiesto: tipo={}",
+                    m.tipo.as_deref().unwrap_or("none")
+                ));
+            }
+            StatementKind::Composicion(capas) => {
+                ctx.composicion.extend(capas.clone());
+                ctx.composicion.sort_by_key(|c| c.z);
+                ctx.log(format!("composicion: {} capas", ctx.composicion.len()));
+            }
+            StatementKind::Modulos(mods) => {
+                for m in mods {
+                    let mut item = m.clone();
+                    item.activo = !item.lazy;
+                    ctx.modulos.push(item);
+                }
+                ctx.modulos.sort_by_key(|m| m.z);
+                let active_count = ctx.modulos.iter().filter(|m| m.activo).count();
+                let lazy_count = ctx.modulos.len() - active_count;
+                let sandbox_count = ctx.modulos.iter().filter(|m| m.sandbox).count();
+                ctx.log(format!(
+                    "modulos: {} módulos ({} activos, {} lazy, {} sandbox)",
+                    ctx.modulos.len(),
+                    active_count,
+                    lazy_count,
+                    sandbox_count
+                ));
             }
             StatementKind::Invariant(inv) => {
                 ctx.invariants.push(inv.clone());
@@ -270,6 +615,113 @@ impl Evaluator {
                     ctx.topology.insert(item.key.clone(), item.value.clone());
                 }
                 ctx.log(format!("topology: {} items", items.len()));
+            }
+            StatementKind::Snapshot(snap) => {
+                let mut snapshot_topology = ctx.topology.clone();
+                for item in &snap.topology {
+                    snapshot_topology.insert(item.key.clone(), item.value.clone());
+                }
+                let topo_len = snapshot_topology.len();
+                let snapshot_state = snap.state.unwrap_or(ctx.state);
+                ctx.snapshots.push(SnapshotRecord {
+                    label: snap.label.clone(),
+                    state: snapshot_state,
+                    topology: snapshot_topology,
+                    referencia: ctx.referencia.clone(),
+                    referencias: ctx.referencias.clone(),
+                });
+                match &snap.label {
+                    Some(l) => ctx.log(format!(
+                        "SNAPSHOT ({}): estado 8D y {} topológicos guardados",
+                        l, topo_len
+                    )),
+                    None => ctx.log(format!(
+                        "SNAPSHOT: estado 8D y {} topológicos guardados",
+                        topo_len
+                    )),
+                }
+            }
+            StatementKind::Referencia(ref_block) => {
+                let snap_label = ref_block
+                    .snapshot
+                    .clone()
+                    .unwrap_or_else(|| format!("antes de {}", ref_block.archivo));
+                ctx.capture_snapshot(Some(snap_label));
+
+                let ref_key = ref_block.archivo.trim().to_lowercase();
+                if ctx.visited_refs.contains(&ref_key) {
+                    return Err(EvalError::Other(format!(
+                        "referencia circular detectada en Design System '{}'",
+                        ref_block.archivo
+                    )));
+                }
+
+                let master_source = ctx
+                    .resolve_reference_source(&ref_block.archivo)
+                    .ok_or_else(|| EvalError::ReferenceNotFound {
+                        archivo: ref_block.archivo.clone(),
+                    })?;
+
+                ctx.visited_refs.insert(ref_key.clone());
+                let master_rima =
+                    Parser::parse(&master_source).map_err(|e| EvalError::Other(e.to_string()));
+                let master_eval = master_rima.and_then(|mr| {
+                    let mut master_ctx = ExecutionContext::new();
+                    master_ctx.references_registry = ctx.references_registry.clone();
+                    master_ctx.visited_refs = ctx.visited_refs.clone();
+                    for s in &mr.statements {
+                        Self::execute_statement(&mut master_ctx, s)?;
+                    }
+                    Ok(Self::context_to_result(&master_ctx))
+                });
+                ctx.visited_refs.remove(&ref_key);
+
+                let master_res = master_eval?;
+                let mut imported_keys = Vec::new();
+                if ref_block.importar.is_empty() {
+                    let mut keys: Vec<String> = master_res.topology.keys().cloned().collect();
+                    keys.sort();
+                    for k in keys {
+                        if let Some(val) = master_res.topology.get(&k) {
+                            ctx.topology.insert(k.clone(), val.clone());
+                            imported_keys.push(k);
+                        }
+                    }
+                } else {
+                    for req_key in &ref_block.importar {
+                        if let Some(val) = master_res.topology.get(req_key) {
+                            ctx.topology.insert(req_key.clone(), val.clone());
+                            imported_keys.push(req_key.clone());
+                        } else {
+                            let req_lower = req_key.to_lowercase();
+                            if let Some((mk, mv)) = master_res
+                                .topology
+                                .iter()
+                                .find(|(k, _)| k.to_lowercase() == req_lower)
+                            {
+                                ctx.topology.insert(mk.clone(), mv.clone());
+                                imported_keys.push(mk.clone());
+                            }
+                        }
+                    }
+                }
+
+                let res_meta = ReferenciaResult {
+                    archivo: ref_block.archivo.clone(),
+                    importar: ref_block.importar.clone(),
+                    imported_keys: imported_keys.clone(),
+                };
+                ctx.referencia = Some(res_meta.clone());
+                ctx.referencias.push(res_meta);
+                let summary = if imported_keys.is_empty() {
+                    "ninguno".to_string()
+                } else {
+                    imported_keys.join(", ")
+                };
+                ctx.log(format!(
+                    "referencia: {} (importados: {})",
+                    ref_block.archivo, summary
+                ));
             }
 
             // ---- Capa 2 ----
@@ -319,54 +771,244 @@ impl Evaluator {
 
             // ---- Capa 4 ----
             StatementKind::Residue(params) => {
+                ctx.has_residue = true;
                 let mut declared_tipo: Option<String> = None;
                 let mut declared_mime: Option<String> = None;
+                let mut residue_codificacion: Option<String> = None;
 
                 for p in params {
                     let kl = p.key.to_lowercase();
                     if matches!(kl.as_str(), "tipo" | "type") {
                         if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
                             declared_tipo = Some(s.to_lowercase());
+                            ctx.residue_tipo = Some(s.clone());
                         }
                     } else if matches!(kl.as_str(), "mime" | "mimetype" | "formato") {
                         if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
                             declared_mime = Some(s.clone());
                         }
+                    } else if matches!(kl.as_str(), "codificacion" | "codificación" | "encoding") {
+                        if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
+                            residue_codificacion = Some(s.clone());
+                        }
                     }
                 }
+
+                let active_codificacion = residue_codificacion
+                    .clone()
+                    .or_else(|| ctx.manifiesto.as_ref().and_then(|m| m.codificacion.clone()));
+                let use_gzip = is_gzip_codificacion(active_codificacion.as_deref());
 
                 for p in params {
                     ctx.variables
                         .insert(format!("residue_{}", p.key), Self::param_to_value(&p.value));
                     let kl = p.key.to_lowercase();
+                    let is_meta_key = matches!(
+                        kl.as_str(),
+                        "tipo"
+                            | "type"
+                            | "mime"
+                            | "mimetype"
+                            | "formato"
+                            | "codificacion"
+                            | "codificación"
+                            | "encoding"
+                            | "descripcion"
+                            | "icono"
+                            | "nombre"
+                            | "algoritmo"
+                            | "mascara"
+                            | "blend"
+                            | "opacidad"
+                            | "normaruido"
+                            | "lyapunov"
+                            | "limiteentropia"
+                    );
 
                     let maybe_data = match &p.value {
                         Parametro::ResiduoData(rd) => Some(rd.clone()),
-                        Parametro::String(s)
-                            if declared_tipo
-                                .as_deref()
-                                .is_some_and(|t| t == "image" || t.starts_with("image/")) =>
-                        {
-                            parse_residuo_data(s, declared_mime.as_deref().or(Some("image")))
+                        Parametro::String(s) if !is_meta_key => {
+                            let parsed = parse_residuo_data(
+                                s,
+                                declared_mime.as_deref().or(declared_tipo.as_deref()),
+                            );
+                            if parsed.is_none() {
+                                ctx.residue_decode_failed = true;
+                            }
+                            parsed
                         }
                         _ => None,
                     };
 
-                    if let Some(rd) = maybe_data {
+                    if let Some(mut rd) = maybe_data {
+                        if use_gzip && !rd.bytes.is_empty() {
+                            let compressed_len = rd.bytes.len();
+                            let decompressed = decompress_gzip(&rd.bytes).map_err(|e| {
+                                EvalError::InvalidCompression(format!(
+                                    "error al descomprimir RESIDUO gzip: {}",
+                                    e
+                                ))
+                            })?;
+                            if decompressed.is_empty() {
+                                return Err(EvalError::InvalidCompression(
+                                    "flujo gzip descomprimido vacío".into(),
+                                ));
+                            }
+                            let decompressed_len = decompressed.len();
+                            let ratio_pct = if decompressed_len > 0 {
+                                ((decompressed_len as f64 - compressed_len as f64)
+                                    / decompressed_len as f64)
+                                    * 100.0
+                            } else {
+                                0.0
+                            };
+                            let updated_mime = if matches!(
+                                rd.mime_type.as_str(),
+                                "application/gzip"
+                                    | "application/x-gzip"
+                                    | "application/octet-stream"
+                            ) {
+                                sniff_image_mime(&decompressed)
+                                    .or_else(|| sniff_audio_mime(&decompressed))
+                                    .or_else(|| sniff_3d_mime(&decompressed))
+                                    .map(|m| m.to_string())
+                                    .unwrap_or_else(|| rd.mime_type.clone())
+                            } else {
+                                rd.mime_type.clone()
+                            };
+                            let decompressed_b64 = encode_base64(&decompressed);
+                            ctx.compression_stats = Some(CompressionStats {
+                                codificacion: active_codificacion
+                                    .clone()
+                                    .unwrap_or_else(|| "gzip+base64".to_string()),
+                                compressed_bytes: compressed_len,
+                                decompressed_bytes: decompressed_len,
+                                ratio_pct,
+                            });
+                            ctx.log(format!(
+                                "residue gunzip: {} -> {} bytes ({:.1}%)",
+                                compressed_len, decompressed_len, ratio_pct
+                            ));
+                            rd = ResiduoData {
+                                mime_type: updated_mime,
+                                base64: decompressed_b64,
+                                bytes: decompressed,
+                            };
+                        }
+
+                        if ctx.residue_bytes.is_none() && !rd.bytes.is_empty() {
+                            ctx.residue_bytes = Some(rd.bytes.clone());
+                        }
                         if !rd.bytes.is_empty() {
-                            let is_image_hint =
+                            let is_audio_hint =
                                 declared_tipo.as_deref().is_some_and(|t| {
+                                    t == "audio"
+                                        || t == "sonido"
+                                        || t == "musica"
+                                        || t == "música"
+                                        || t.starts_with("audio/")
+                                }) || matches!(kl.as_str(), "audio" | "sonido" | "musica")
+                                    || rd.mime_type.starts_with("audio/")
+                                    || sniff_audio_mime(&rd.bytes).is_some();
+
+                            let is_3d_hint = !is_audio_hint
+                                && (declared_tipo.as_deref().is_some_and(|t| {
+                                    t == "3d"
+                                        || t == "modelo"
+                                        || t == "modelo3d"
+                                        || t == "gltf"
+                                        || t == "glb"
+                                        || t == "obj"
+                                        || t.starts_with("model/")
+                                }) || matches!(
+                                    kl.as_str(),
+                                    "modelo" | "modelo3d" | "mesh" | "gltf" | "glb" | "obj" | "3d"
+                                ) || rd.mime_type.starts_with("model/")
+                                    || sniff_3d_mime(&rd.bytes).is_some());
+
+                            let is_image_hint = !is_audio_hint
+                                && !is_3d_hint
+                                && (declared_tipo.as_deref().is_some_and(|t| {
                                     t == "image"
                                         || t == "imagen"
                                         || t == "foto"
                                         || t.starts_with("image/")
                                 }) || matches!(kl.as_str(), "imagen" | "image" | "foto")
                                     || rd.mime_type.starts_with("image/")
-                                    || sniff_image_mime(&rd.bytes).is_some();
+                                    || sniff_image_mime(&rd.bytes).is_some());
 
-                            if is_image_hint {
+                            if is_audio_hint {
                                 let final_mime = if let Some(ref m) = declared_mime {
-                                    m.clone()
+                                    if m.contains('/') {
+                                        m.clone()
+                                    } else if rd.mime_type.starts_with("audio/") {
+                                        rd.mime_type.clone()
+                                    } else {
+                                        match m.to_lowercase().as_str() {
+                                            "mp3" => "audio/mp3".to_string(),
+                                            "mpeg" => "audio/mpeg".to_string(),
+                                            "ogg" => "audio/ogg".to_string(),
+                                            "wav" => "audio/wav".to_string(),
+                                            _ => sniff_audio_mime(&rd.bytes)
+                                                .unwrap_or("audio/wav")
+                                                .to_string(),
+                                        }
+                                    }
+                                } else if rd.mime_type.starts_with("audio/") {
+                                    rd.mime_type.clone()
+                                } else {
+                                    sniff_audio_mime(&rd.bytes)
+                                        .unwrap_or("audio/wav")
+                                        .to_string()
+                                };
+                                ctx.residuo_audio =
+                                    Some(format!("data:{};base64,{}", final_mime, rd.base64));
+                                ctx.log(format!(
+                                    "residue decoded audio: {} ({} bytes)",
+                                    final_mime,
+                                    rd.bytes.len()
+                                ));
+                            } else if is_3d_hint {
+                                let final_mime = if let Some(ref m) = declared_mime {
+                                    if m.contains('/') {
+                                        m.clone()
+                                    } else if rd.mime_type.starts_with("model/") {
+                                        rd.mime_type.clone()
+                                    } else {
+                                        match m.to_lowercase().as_str() {
+                                            "glb" | "gltf-binary" => {
+                                                "model/gltf-binary".to_string()
+                                            }
+                                            "gltf" | "gltf+json" => "model/gltf+json".to_string(),
+                                            "obj" => "model/obj".to_string(),
+                                            _ => sniff_3d_mime(&rd.bytes)
+                                                .unwrap_or("model/gltf-binary")
+                                                .to_string(),
+                                        }
+                                    }
+                                } else if rd.mime_type.starts_with("model/") {
+                                    rd.mime_type.clone()
+                                } else {
+                                    sniff_3d_mime(&rd.bytes)
+                                        .unwrap_or("model/gltf-binary")
+                                        .to_string()
+                                };
+                                ctx.residuo_3d =
+                                    Some(format!("data:{};base64,{}", final_mime, rd.base64));
+                                ctx.log(format!(
+                                    "residue decoded 3d: {} ({} bytes)",
+                                    final_mime,
+                                    rd.bytes.len()
+                                ));
+                            } else if is_image_hint {
+                                let final_mime = if let Some(ref m) = declared_mime {
+                                    if m.contains('/') {
+                                        m.clone()
+                                    } else if rd.mime_type.starts_with("image/") {
+                                        rd.mime_type.clone()
+                                    } else {
+                                        format!("image/{}", m.to_lowercase())
+                                    }
                                 } else if rd.mime_type.starts_with("image/") {
                                     rd.mime_type.clone()
                                 } else {
@@ -449,6 +1091,111 @@ impl Evaluator {
                 // Ignorar
             }
         }
+        Ok(())
+    }
+
+    fn validate_firma(
+        rima: &Rima,
+        ctx: &mut ExecutionContext,
+        expected_public_key: Option<&[u8]>,
+    ) -> Result<(), EvalError> {
+        let Some(ref firma) = ctx.firma else {
+            return Ok(());
+        };
+
+        if ctx.firma_count > 1 {
+            return Err(EvalError::InvalidSignature(
+                "múltiples bloques FIRMA detectados".into(),
+            ));
+        }
+
+        if !firma.algoritmo.trim().eq_ignore_ascii_case("ML-DSA-44") {
+            return Err(EvalError::InvalidSignature(format!(
+                "algoritmo no soportado: '{}'",
+                firma.algoritmo
+            )));
+        }
+
+        let payload = rima.signed_payload.as_deref().ok_or_else(|| {
+            EvalError::InvalidSignature("contenido canónico firmado no disponible".into())
+        })?;
+
+        let declared_hash_raw = firma
+            .hash
+            .as_deref()
+            .ok_or_else(|| EvalError::InvalidSignature("falta campo Hash en FIRMA".into()))?
+            .trim();
+
+        let declared_hex = declared_hash_raw
+            .strip_prefix("blake3:")
+            .or_else(|| {
+                if declared_hash_raw.len() >= 7
+                    && declared_hash_raw[..7].eq_ignore_ascii_case("blake3:")
+                {
+                    Some(&declared_hash_raw[7..])
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| EvalError::InvalidSignature("Hash debe usar prefijo blake3:".into()))?;
+
+        if declared_hex.len() != 64 || !declared_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(EvalError::InvalidSignature(
+                "formato de hash BLAKE3 inválido".into(),
+            ));
+        }
+
+        let computed_hex = blake3::hash(payload.as_bytes()).to_hex().to_string();
+        if !declared_hex.eq_ignore_ascii_case(&computed_hex) {
+            return Err(EvalError::InvalidSignature(
+                "hash BLAKE3 no coincide con el contenido".into(),
+            ));
+        }
+
+        let sello_b64 = firma
+            .sello
+            .as_deref()
+            .ok_or_else(|| EvalError::InvalidSignature("falta campo Sello en FIRMA".into()))?;
+        let sig_bytes = decode_base64(sello_b64)
+            .map_err(|_| EvalError::InvalidSignature("Sello Base64 malformado".into()))?;
+        let sig_arr: [u8; SIG_LEN] = sig_bytes.try_into().map_err(|_| {
+            EvalError::InvalidSignature("longitud de firma ML-DSA-44 inválida".into())
+        })?;
+
+        let pk_bytes: Vec<u8> = if let Some(ref pk_b64) = firma.public_key {
+            let decoded_pk = decode_base64(pk_b64)
+                .map_err(|_| EvalError::InvalidSignature("PublicKey Base64 malformada".into()))?;
+            if let Some(expected_pk) = expected_public_key {
+                if decoded_pk.as_slice() != expected_pk {
+                    return Err(EvalError::InvalidSignature(
+                        "PublicKey embebida no coincide con la llave esperada".into(),
+                    ));
+                }
+            }
+            decoded_pk
+        } else if let Some(expected_pk) = expected_public_key {
+            expected_pk.to_vec()
+        } else {
+            return Err(EvalError::InvalidSignature(
+                "falta PublicKey para verificar el Sello ML-DSA-44".into(),
+            ));
+        };
+
+        let pk_arr: [u8; PK_LEN] = pk_bytes.try_into().map_err(|_| {
+            EvalError::InvalidSignature("longitud de llave pública ML-DSA-44 inválida".into())
+        })?;
+
+        let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr)
+            .map_err(|_| EvalError::InvalidSignature("llave pública ML-DSA-44 inválida".into()))?;
+
+        if !pk.verify(payload.as_bytes(), &sig_arr, b"") {
+            return Err(EvalError::InvalidSignature(
+                "firma ML-DSA-44 inválida".into(),
+            ));
+        }
+
+        ctx.firma_verificada = true;
+        ctx.log("firma verificada: ML-DSA-44 + blake3");
         Ok(())
     }
 
@@ -1030,6 +1777,60 @@ impl Evaluator {
                     actual,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn validate_manifiesto(ctx: &ExecutionContext) -> Result<(), EvalError> {
+        let Some(ref m) = ctx.manifiesto else {
+            return Ok(());
+        };
+        let Some(ref expected_raw) = m.tipo else {
+            return Ok(());
+        };
+        if !ctx.has_residue {
+            return Ok(());
+        }
+        let expected = expected_raw.trim().to_lowercase();
+        match ctx.residue_tipo.as_deref() {
+            Some(actual_raw) => {
+                let actual = actual_raw.trim().to_lowercase();
+                let matches = if expected == "image" {
+                    actual == "image" || actual.starts_with("image/")
+                } else {
+                    actual == expected
+                };
+                if !matches {
+                    return Err(EvalError::ManifestMismatch {
+                        expected: expected_raw.clone(),
+                        actual: Some(actual_raw.to_string()),
+                    });
+                }
+            }
+            None => {
+                return Err(EvalError::ManifestMismatch {
+                    expected: expected_raw.clone(),
+                    actual: None,
+                });
+            }
+        }
+
+        // Validación de Magic Bytes (el "archivo mentiroso"):
+        // Si el Manifiesto declara image / audio / 3d, verificar la firma real de los bytes decodificados.
+        if let Some(expected_magic) = ctx
+            .residue_bytes
+            .as_deref()
+            .map(|b| matches_magic_bytes(&expected, b))
+        {
+            if let Some(false) = expected_magic {
+                return Err(EvalError::MagicBytesMismatch {
+                    tipo: expected_raw.clone(),
+                });
+            }
+        } else if matches_magic_bytes(&expected, &[]).is_some() {
+            return Err(EvalError::MagicBytesMismatch {
+                tipo: expected_raw.clone(),
+            });
         }
         Ok(())
     }
@@ -1727,5 +2528,468 @@ PESOS: Topologicos[0.5] | Causales[0.5] | Resonancia[0.5] | Interferencia[0.5]
             raw_res.residuo_renderizable.as_deref(),
             Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
         );
+    }
+
+    #[test]
+    fn test_manifiesto_semantic_and_security_validation() {
+        let valid_src = r#"
+RIMA: SunsetPhoto
+MANIFIESTO: Tipo["image"] | Descripcion["Atardecer en la playa"] | Icono["mountain"] | Formato["png"];
+RESIDUO: Tipo["image"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="];
+"#;
+        let res = eval(valid_src).unwrap();
+        let m = res.manifiesto.expect("debe incluir manifiesto");
+        assert_eq!(m.tipo.as_deref(), Some("image"));
+        assert_eq!(m.descripcion.as_deref(), Some("Atardecer en la playa"));
+        assert_eq!(m.icono.as_deref(), Some("mountain"));
+        assert_eq!(m.formato.as_deref(), Some("png"));
+        assert!(res.residuo_renderizable.is_some());
+
+        // Seguridad: Manifiesto dice Tipo["image"] pero Residuo declara Tipo["script"] -> rechazo
+        let mismatch_src = r#"
+RIMA: Spoofed
+MANIFIESTO: Tipo["image"] | Descripcion["Un gatito"];
+RESIDUO: Tipo["script"] | Payload["alert(1)"];
+"#;
+        let err = eval(mismatch_src).unwrap_err();
+        assert!(matches!(err, EvalError::ManifestMismatch { .. }));
+
+        // Seguridad: Manifiesto dice Tipo["image"] pero Residuo omite Tipo -> rechazo
+        let missing_tipo_src = r#"
+RIMA: MissingResiduoTipo
+MANIFIESTO: Tipo["image"] | Descripcion["Foto sin tipo en residuo"];
+RESIDUO: Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="];
+"#;
+        let err_missing = eval(missing_tipo_src).unwrap_err();
+        assert!(matches!(
+            err_missing,
+            EvalError::ManifestMismatch { actual: None, .. }
+        ));
+    }
+
+    #[test]
+    fn test_magic_bytes_security_validation() {
+        // Texto plano en Base64 ("texto plano") disfrazado como image -> rechazo por Magic Bytes
+        let liar_image_b64 = r#"
+RIMA: LiarImageBase64
+MANIFIESTO: Tipo["image"] | Descripcion["Un gatito"];
+RESIDUO: Tipo["image"] | Imagen["dGV4dG8gcGxhbm8="];
+"#;
+        let err = eval(liar_image_b64).unwrap_err();
+        assert!(matches!(err, EvalError::MagicBytesMismatch { .. }));
+        assert!(err
+            .to_string()
+            .contains("Magic Bytes mismatch: el archivo no es un image válido"));
+
+        // Texto plano literal (no Base64) con prefijo data:image/png forjado -> rechazo
+        let liar_data_url = r#"
+RIMA: LiarDataUrl
+MANIFIESTO: Tipo["image"] | Descripcion["Imagen falsa"];
+RESIDUO: Tipo["image"] | Imagen["data:image/png;base64,SG9sYSBtdW5kbyE="];
+"#;
+        assert!(matches!(
+            eval(liar_data_url),
+            Err(EvalError::MagicBytesMismatch { .. })
+        ));
+
+        // JPG válido (FF D8 FF) -> pasa
+        let valid_jpg = r#"
+RIMA: ValidJpg
+MANIFIESTO: Tipo["image"] | Descripcion["Foto JPG"];
+RESIDUO: Tipo["image"] | Imagen["/9j/4AAQSkZJRg=="];
+"#;
+        assert!(eval(valid_jpg).is_ok());
+
+        // Audio válido (RIFF, OggS, ID3) -> pasa; texto plano -> falla
+        let valid_wav = r#"
+RIMA: ValidWav
+MANIFIESTO: Tipo["audio"] | Descripcion["Nota WAV"];
+RESIDUO: Tipo["audio"] | Audio["UklGRgAAAABXQVZF"];
+"#;
+        assert!(eval(valid_wav).is_ok());
+
+        let valid_ogg = r#"
+RIMA: ValidOgg
+MANIFIESTO: Tipo["audio"] | Descripcion["Nota OGG"];
+RESIDUO: Tipo["audio"] | Audio["T2dnUwACAAAAAAAAAAA="];
+"#;
+        assert!(eval(valid_ogg).is_ok());
+
+        let valid_mp3 = r#"
+RIMA: ValidMp3
+MANIFIESTO: Tipo["audio"] | Descripcion["Nota MP3"];
+RESIDUO: Tipo["audio"] | Audio["SUQzAwAAAAA="];
+"#;
+        assert!(eval(valid_mp3).is_ok());
+
+        let liar_audio = r#"
+RIMA: LiarAudio
+MANIFIESTO: Tipo["audio"] | Descripcion["Audio falso"];
+RESIDUO: Tipo["audio"] | Audio["dGV4dG8gcGxhbm8="];
+"#;
+        let err_audio = eval(liar_audio).unwrap_err();
+        assert!(err_audio
+            .to_string()
+            .contains("Magic Bytes mismatch: el archivo no es un audio válido"));
+
+        // 3D válido (glTF = 67 6C 54 46, OBJ = 4F 62 6A 00) -> pasa; texto plano -> falla
+        let valid_gltf = r#"
+RIMA: ValidGltf
+MANIFIESTO: Tipo["3d"] | Descripcion["Cubo glTF"];
+RESIDUO: Tipo["3d"] | Modelo["Z2xURgIAAAA="];
+"#;
+        assert!(eval(valid_gltf).is_ok());
+
+        let valid_obj = r#"
+RIMA: ValidObj
+MANIFIESTO: Tipo["3d"] | Descripcion["Malla OBJ"];
+RESIDUO: Tipo["3d"] | Modelo["T2JqAAAAAA=="];
+"#;
+        assert!(eval(valid_obj).is_ok());
+
+        let liar_3d = r#"
+RIMA: Liar3d
+MANIFIESTO: Tipo["3d"] | Descripcion["Modelo falso"];
+RESIDUO: Tipo["3d"] | Modelo["dGV4dG8gcGxhbm8="];
+"#;
+        let err_3d = eval(liar_3d).unwrap_err();
+        assert!(err_3d
+            .to_string()
+            .contains("Magic Bytes mismatch: el archivo no es un 3d válido"));
+    }
+
+    #[test]
+    fn test_residuo_audio_extraction() {
+        let mp3_fffb = r#"
+RIMA: Mp3FrameSync
+MANIFIESTO: Tipo["audio"] | Descripcion["MP3 sync FFFB"] | Formato["mp3"];
+RESIDUO: Tipo["audio"] | Audio["data:audio/mp3;base64,//uQxAAAAAA="];
+"#;
+        let res_mp3 = eval(mp3_fffb).unwrap();
+        assert_eq!(
+            res_mp3.residuo_audio.as_deref(),
+            Some("data:audio/mp3;base64,//uQxAAAAAA=")
+        );
+        assert!(res_mp3.residuo_renderizable.is_none());
+
+        let wav_raw = r#"
+RIMA: WavRaw
+MANIFIESTO: Tipo["audio"] | Descripcion["WAV sin prefijo"];
+RESIDUO: Tipo["audio"] | Audio["UklGRgAAAABXQVZF"];
+"#;
+        let res_wav = eval(wav_raw).unwrap();
+        assert_eq!(
+            res_wav.residuo_audio.as_deref(),
+            Some("data:audio/wav;base64,UklGRgAAAABXQVZF")
+        );
+    }
+
+    #[test]
+    fn test_residuo_3d_extraction_and_magic_bytes() {
+        // GLB válido (67 6C 54 46 = "glTF") sin prefijo data: -> infiere model/gltf-binary
+        let glb_raw = r#"
+RIMA: CubeGlb
+MANIFIESTO: Tipo["3d"] | Descripcion["Cubo GLB"] | Icono["3d"] | Formato["glb"];
+RESIDUO: Tipo["3d"] | Modelo["Z2xURgIAAAA="];
+"#;
+        let res_glb = eval(glb_raw).unwrap();
+        assert_eq!(
+            res_glb.residuo_3d.as_deref(),
+            Some("data:model/gltf-binary;base64,Z2xURgIAAAA=")
+        );
+        assert!(res_glb.residuo_renderizable.is_none());
+        assert!(res_glb.residuo_audio.is_none());
+
+        // Wavefront OBJ válido ("v 0 0 0\nf 1 1 1") en Base64: "diAwIDAgMApmIDEgMSAx"
+        let obj_text = r#"
+RIMA: TriangleObj
+MANIFIESTO: Tipo["3d"] | Descripcion["Malla OBJ"] | Formato["obj"];
+RESIDUO: Tipo["3d"] | Modelo["diAwIDAgMApmIDEgMSAx"];
+"#;
+        let res_obj = eval(obj_text).unwrap();
+        assert_eq!(
+            res_obj.residuo_3d.as_deref(),
+            Some("data:model/obj;base64,diAwIDAgMApmIDEgMSAx")
+        );
+
+        // Texto plano sin "v " ni "f " disfrazado de 3d -> rechazo
+        let liar_obj = r#"
+RIMA: FakeObj
+MANIFIESTO: Tipo["3d"] | Descripcion["OBJ mentiroso"];
+RESIDUO: Tipo["3d"] | Modelo["diBhbGdvIGZhbHNv"];
+"#;
+        let err = eval(liar_obj).unwrap_err();
+        assert!(matches!(err, EvalError::MagicBytesMismatch { .. }));
+    }
+
+    fn sign_koko_deterministic_for_test(
+        unsigned_body: &str,
+        seed: [u8; 32],
+        embed_pk: bool,
+    ) -> (String, [u8; PK_LEN], String) {
+        use fips204::traits::{KeyGen, Signer};
+        let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&seed);
+        let canonical = strip_firma_from_koko_source(unsigned_body);
+        let hash_hex = blake3::hash(canonical.as_bytes()).to_hex().to_string();
+        let sig = sk
+            .try_sign_with_seed(&[0x42; 32], canonical.as_bytes(), b"")
+            .expect("sign_with_seed debe funcionar");
+        let sello_b64 = encode_base64(&sig);
+        let pk_bytes = pk.into_bytes();
+        let pk_b64 = encode_base64(&pk_bytes);
+
+        let firma_line = if embed_pk {
+            format!(
+                "FIRMA: Algoritmo[\"ML-DSA-44\"] | Hash[\"blake3:{}\"] | Sello[\"{}\"] | PublicKey[\"{}\"];",
+                hash_hex, sello_b64, pk_b64
+            )
+        } else {
+            format!(
+                "FIRMA: Algoritmo[\"ML-DSA-44\"] | Hash[\"blake3:{}\"] | Sello[\"{}\"];",
+                hash_hex, sello_b64
+            )
+        };
+
+        let signed = format!("{}\n{}\n", canonical, firma_line);
+        (signed, pk_bytes, hash_hex)
+    }
+
+    #[test]
+    fn test_firma_ml_dsa_44_blake3_valid_and_tamper_rejection() {
+        let base_doc = r#"
+RIMA: HelloSigned_v2
+VERSION: "2.0.0-hello"
+AUTOR: "Mariano_Leguiza"
+MANIFIESTO: Tipo["image"] | Descripcion["Pixel firmado"] | Formato["png"];
+INVARIANT: Etica >= 0.85
+RESONANCIA: Vector[0.4, 0.15, 0.5, 0.2, 0.95, 0.1, 0.528, 0.08]
+RESIDUO: Tipo["image"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="];
+"#;
+
+        let (signed, pk_bytes, hash_hex) =
+            sign_koko_deterministic_for_test(base_doc, [7u8; 32], true);
+
+        // 1. Firma válida con PK embebida
+        let ok_res = eval(&signed).unwrap();
+        assert!(ok_res.firma_verificada);
+        let firma = ok_res.firma.expect("debe exponer FirmaBlock");
+        assert_eq!(firma.algoritmo, "ML-DSA-44");
+        assert_eq!(
+            firma.hash.as_deref(),
+            Some(format!("blake3:{}", hash_hex).as_str())
+        );
+
+        // 2. Firma válida verificada contra PK externa esperada
+        let rima = Parser::parse(&signed).unwrap();
+        let ok_ext = Evaluator::evaluate_with_public_key(&rima, Some(&pk_bytes)).unwrap();
+        assert!(ok_ext.firma_verificada);
+
+        // 3. Adulterar 1 carácter del contenido semántico -> rechazo inmediato
+        let tampered_body = signed.replace("0.528", "0.529");
+        let err_body = eval(&tampered_body).unwrap_err();
+        assert!(matches!(err_body, EvalError::InvalidSignature(_)));
+        assert!(err_body
+            .to_string()
+            .contains("Archivo adulterado o firma inválida"));
+
+        // 4. Adulterar 1 carácter del RESIDUO -> rechazo inmediato
+        let tampered_residuo = signed.replace("Pixel firmado", "Pixel alterado");
+        let err_res = eval(&tampered_residuo).unwrap_err();
+        assert!(err_res
+            .to_string()
+            .contains("Archivo adulterado o firma inválida"));
+
+        // 5. Adulterar el Hash declarado -> rechazo inmediato
+        let tampered_hash = signed.replace(&hash_hex[..4], "0000");
+        let err_hash = eval(&tampered_hash).unwrap_err();
+        assert!(err_hash
+            .to_string()
+            .contains("Archivo adulterado o firma inválida"));
+
+        // 6. Llave pública externa distinta -> rechazo inmediato
+        use fips204::traits::KeyGen;
+        let (other_pk, _) = ml_dsa_44::KG::keygen_from_seed(&[9u8; 32]);
+        let err_pk =
+            Evaluator::evaluate_with_public_key(&rima, Some(&other_pk.into_bytes())).unwrap_err();
+        assert!(err_pk
+            .to_string()
+            .contains("Archivo adulterado o firma inválida"));
+
+        // 7. Sin PK embebida: falla si no se pasa externa, pasa si se pasa externa
+        let (signed_no_pk, pk_no_embed, _) =
+            sign_koko_deterministic_for_test(base_doc, [11u8; 32], false);
+        assert!(eval(&signed_no_pk).is_err());
+        let rima_no_pk = Parser::parse(&signed_no_pk).unwrap();
+        let res_no_pk =
+            Evaluator::evaluate_with_public_key(&rima_no_pk, Some(&pk_no_embed)).unwrap();
+        assert!(res_no_pk.firma_verificada);
+
+        // 8. Múltiples bloques FIRMA -> rechazo
+        let duplicate = format!(
+            "{}\nFIRMA: Algoritmo[\"ML-DSA-44\"] | Hash[\"blake3:{}\"] | Sello[\"AA==\"];\n",
+            signed, hash_hex
+        );
+        assert!(eval(&duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("Archivo adulterado o firma inválida"));
+
+        // 9. Compatibilidad legacy: FIRMA: "ML-DSA-65-TEST" sigue funcionando sin romperse
+        let legacy = "RIMA: Legacy\nFIRMA: \"ML-DSA-65-TEST\"\nRESONANCIA: Vector[0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.5, 0.1]\n";
+        let legacy_res = eval(legacy).unwrap();
+        assert!(!legacy_res.firma_verificada);
+        assert!(legacy_res.firma.is_none());
+    }
+
+    #[test]
+    fn test_composicion_sorting_and_props() {
+        let src = r#"
+RIMA: ComposicionTest
+COMPOSICION:
+    CAPA: Nombre["Frente"] | Z[2] | Modo["screen"] | Opacidad[0.5] | Recurso["overlay.png"];
+    CAPA: Nombre["Fondo"] | Z[-1] | Modo["normal"] | Opacidad[1.0] | Recurso["bg.jpg"];
+    CAPA: Nombre["Modelo 3D"] | Z[0] | Modo["multiply"] | Opacidad[0.85] | Recurso["cube.glb"];
+"#;
+        let res = eval(src).expect("debe parsear y evaluar composicion");
+        assert_eq!(res.composicion.len(), 3);
+        // Debe estar ordenado por Z ascendente: -1, 0, 2
+        assert_eq!(res.composicion[0].nombre, "Fondo");
+        assert_eq!(res.composicion[0].z, -1);
+        assert_eq!(res.composicion[0].modo, "normal");
+        assert_eq!(res.composicion[0].opacidad, 1.0);
+        assert_eq!(res.composicion[0].recurso, "bg.jpg");
+
+        assert_eq!(res.composicion[1].nombre, "Modelo 3D");
+        assert_eq!(res.composicion[1].z, 0);
+        assert_eq!(res.composicion[1].modo, "multiply");
+        assert_eq!(res.composicion[1].opacidad, 0.85);
+
+        assert_eq!(res.composicion[2].nombre, "Frente");
+        assert_eq!(res.composicion[2].z, 2);
+        assert_eq!(res.composicion[2].modo, "screen");
+        assert_eq!(res.composicion[2].opacidad, 0.5);
+    }
+
+    #[test]
+    fn test_referencia_granular_import_and_rollback() {
+        let master_src = include_str!("../../../examples/master_brand.koko");
+        let child_src = include_str!("../../../examples/child_app.koko");
+
+        let mut refs = HashMap::new();
+        refs.insert("master_brand.koko".to_string(), master_src.to_string());
+
+        let rima = Parser::parse(child_src).unwrap();
+        let mut ctx = Evaluator::evaluate_to_context(&rima, None, Some(&refs)).unwrap();
+        let res = Evaluator::context_to_result(&ctx);
+
+        assert!(res.topology.contains_key("Boton_Pastilla"));
+        assert!(!res.topology.contains_key("Fondo_Glass"));
+        assert!(matches!(
+            res.topology.get("Paleta"),
+            Some(Parametro::String(s)) if s == "#e94e5a"
+        ));
+        assert!(matches!(
+            res.topology.get("Fuente"),
+            Some(Parametro::String(s)) if s == "Nunito"
+        ));
+        let ref_meta = res.referencia.as_ref().expect("debe incluir referencia");
+        assert_eq!(ref_meta.archivo, "master_brand.koko");
+        assert_eq!(ref_meta.imported_keys, vec!["Boton_Pastilla".to_string()]);
+        assert!(res.can_rollback);
+        assert_eq!(res.snapshot_count, 1);
+
+        // Mutar estado tras importación y verificar rollback
+        ctx.state[0] = 0.77;
+        assert!(rollback(&mut ctx));
+        let restored = Evaluator::context_to_result(&ctx);
+        assert!(!restored.topology.contains_key("Boton_Pastilla"));
+        assert!(matches!(
+            restored.topology.get("Paleta"),
+            Some(Parametro::String(s)) if s == "#e94e5a"
+        ));
+        assert!((restored.final_state[0] - 0.0).abs() < 1e-9);
+        assert!(restored.referencia.is_none());
+        assert!(!restored.can_rollback);
+        assert!(!rollback(&mut ctx));
+
+        // Sin Importar -> importa todos los TOPOLOGICOS del maestro
+        let all_src = "RIMA: ImportAll\nREFERENCIA: Archivo[\"master_brand.koko\"];\n";
+        let all_rima = Parser::parse(all_src).unwrap();
+        let all_res = Evaluator::evaluate_with_references(&all_rima, None, &refs).unwrap();
+        assert!(all_res.topology.contains_key("Paleta"));
+        assert!(all_res.topology.contains_key("Fuente"));
+        assert!(all_res.topology.contains_key("Boton_Pastilla"));
+        assert!(all_res.topology.contains_key("Fondo_Glass"));
+    }
+
+    #[test]
+    fn test_gzip_compressed_residue_roundtrip_and_magic_bytes_security() {
+        // 1. PNG real (1x1 px) comprimido con gzip + Codificacion["gzip+base64"]
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let png_bytes = decode_base64(png_b64).unwrap();
+        let gz_png = compress_gzip(&png_bytes).unwrap();
+        let gz_png_b64 = encode_base64(&gz_png);
+
+        let src_png = format!(
+            "RIMA: GzipPngTest\nMANIFIESTO: Tipo[\"image\"] | Formato[\"png\"] | Codificacion[\"gzip+base64\"];\nRESIDUO: Tipo[\"image\"] | Imagen[\"data:application/gzip;base64,{}\"];\n",
+            gz_png_b64
+        );
+        let res_png =
+            eval(&src_png).expect("PNG comprimido con gzip debe descomprimir y pasar Magic Bytes");
+        assert_eq!(
+            res_png
+                .manifiesto
+                .as_ref()
+                .and_then(|m| m.codificacion.as_deref()),
+            Some("gzip+base64")
+        );
+        assert_eq!(
+            res_png.residuo_renderizable.as_deref(),
+            Some(format!("data:image/png;base64,{}", png_b64).as_str())
+        );
+        let stats = res_png
+            .compression_stats
+            .expect("debe reportar compression_stats");
+        assert_eq!(stats.decompressed_bytes, png_bytes.len());
+        assert_eq!(stats.compressed_bytes, gz_png.len());
+
+        // 2. Modelo 3D GLB repetitivo comprimido con Codificacion["gzip"]
+        let mut glb_bytes = vec![0x67, 0x6C, 0x54, 0x46, 2, 0, 0, 0];
+        glb_bytes.extend(std::iter::repeat_n(0x41u8, 256));
+        let gz_glb = compress_gzip(&glb_bytes).unwrap();
+        assert!(gz_glb.len() < glb_bytes.len());
+        let src_glb = format!(
+            "RIMA: GzipGlbTest\nMANIFIESTO: Tipo[\"3d\"] | Formato[\"glb\"] | Codificacion[\"gzip\"];\nRESIDUO: Tipo[\"3d\"] | Modelo[\"data:application/gzip;base64,{}\"];\n",
+            encode_base64(&gz_glb)
+        );
+        let res_glb =
+            eval(&src_glb).expect("GLB comprimido con gzip debe descomprimir y renderizar");
+        assert_eq!(
+            res_glb.residuo_3d.as_deref(),
+            Some(
+                format!(
+                    "data:model/gltf-binary;base64,{}",
+                    encode_base64(&glb_bytes)
+                )
+                .as_str()
+            )
+        );
+
+        // 3. Seguridad: texto plano comprimido con gzip intentando hacerse pasar por Tipo["image"]
+        let fake_gz = compress_gzip(b"esto es texto plano disfrazado dentro de gzip").unwrap();
+        let src_liar = format!(
+            "RIMA: GzipLiarTest\nMANIFIESTO: Tipo[\"image\"] | Codificacion[\"gzip+base64\"];\nRESIDUO: Tipo[\"image\"] | Imagen[\"data:application/gzip;base64,{}\"];\n",
+            encode_base64(&fake_gz)
+        );
+        let err_liar = eval(&src_liar).unwrap_err();
+        assert!(matches!(err_liar, EvalError::MagicBytesMismatch { .. }));
+
+        // 4. Payload corrupto con Codificacion["gzip+base64"] -> InvalidCompression
+        let src_corrupt = format!(
+            "RIMA: GzipCorruptTest\nMANIFIESTO: Tipo[\"image\"] | Codificacion[\"gzip+base64\"];\nRESIDUO: Tipo[\"image\"] | Imagen[\"data:application/gzip;base64,{}\"];\n",
+            encode_base64(b"not-valid-gzip-stream")
+        );
+        let err_corrupt = eval(&src_corrupt).unwrap_err();
+        assert!(matches!(err_corrupt, EvalError::InvalidCompression(_)));
     }
 }
