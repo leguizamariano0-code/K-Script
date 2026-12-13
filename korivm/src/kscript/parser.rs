@@ -7,6 +7,14 @@
 use crate::kscript::ast::*;
 use crate::kscript::dictionary::KScriptDictionary;
 use crate::kscript::lexer::{Lexer, SpannedToken, Token};
+use crate::kscript::ui_ast::{
+    AirScale, KokoUiSection, ResponsiveMutation, UiContent, UiContentItem, UiGlyphLayout,
+    UiGlyphOrientation, UiModifier, WindRoseSlot,
+};
+use crate::kscript::ui_tokens::{
+    parse_ui_align, parse_ui_bool, parse_ui_grid_spec, parse_ui_typography_scale,
+    resolve_vibe_tokens,
+};
 use std::fmt;
 
 // ============================================================================
@@ -118,9 +126,15 @@ impl Parser {
                 "VERSION" | "AUTOR" | "HASH" => return self.parse_header_field(start),
                 "FIRMA" => return self.parse_firma(start),
                 "MANIFIESTO" => return self.parse_manifiesto(start),
+                "INDICE" => return self.parse_indice(start),
+                "HISTORIAL" => return self.parse_historial(start),
+                "SEED" => return self.parse_standalone_seed(start),
+                "TELEMETRIA" | "TELEMETRÍA" => return self.parse_telemetria(start),
+                "RECURSOS" => return self.parse_recursos(start),
                 "COMPOSICION" => return self.parse_composicion(start),
                 "MODULOS" => return self.parse_modulos(start),
                 "MODULO" => return self.parse_standalone_modulo(start),
+                "LLAMAR" => return self.parse_module_call(start),
                 "INVARIANT" => return self.parse_invariant(start),
                 "FRECUENCIAS" => return self.parse_frequencies(start),
                 "TOPOLOGICOS" => return self.parse_topology(start),
@@ -133,8 +147,20 @@ impl Parser {
                 "ARMONICOS" => return self.parse_harmonics(start),
                 "RESIDUO" => return self.parse_residue(start),
                 "PESOS" => return self.parse_weights(start),
+                "UI" if self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|st| matches!(st.0, Token::Colon)) =>
+                {
+                    return self.parse_ui_section(start);
+                }
                 _ => {}
             }
+        }
+        if self.peek_wind_rose_slot().is_some()
+            || (self.check(&Token::GlyphMap) && self.peek_wind_rose_slot_at(1).is_some())
+        {
+            return self.parse_standalone_wind_rose_section(start);
         }
         self.parse_kscript(start)
     }
@@ -254,6 +280,1111 @@ impl Parser {
         Ok(Spanned::new(StatementKind::Manifiesto(manifiesto), start))
     }
 
+    fn parse_indice(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("INDICE")?;
+        self.expect(&Token::Colon)?;
+        self.skip_newlines();
+
+        let mut modules = Vec::new();
+        loop {
+            self.skip_newlines();
+            let is_entry = self
+                .peek_identifier()
+                .is_some_and(|s| s.eq_ignore_ascii_case("modulo"))
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|st| matches!(st.0, Token::OpenBracket));
+            if !is_entry {
+                break;
+            }
+
+            self.expect_keyword("modulo")?;
+            self.expect(&Token::OpenBracket)?;
+            let name = match self.peek_token().clone() {
+                Token::String(s) | Token::Identifier(s) => {
+                    self.advance();
+                    s.trim().to_string()
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "se esperaba nombre de módulo en INDICE, se encontró {}",
+                        other.kind_name()
+                    )))
+                }
+            };
+            self.expect(&Token::CloseBracket)?;
+            self.expect(&Token::Equals)?;
+
+            let hash = self.parse_indice_hash()?;
+            let mut size_bytes: u64 = 0;
+            let mut deps: Vec<String> = Vec::new();
+            let mut capacidades: Vec<String> = Vec::new();
+            let mut puede_llamar: Vec<String> = Vec::new();
+            let mut no_puede_llamar: Vec<String> = Vec::new();
+
+            while self.consume_optional(&Token::Bar) {
+                let meta_key = self.expect_identifier()?.to_lowercase();
+                match meta_key.as_str() {
+                    "size" | "tamano" | "tamaño" | "bytes" => {
+                        size_bytes = self.parse_indice_size()?;
+                    }
+                    "deps" | "dependencias" | "dependencies" => {
+                        self.consume_optional(&Token::Colon);
+                        self.expect(&Token::OpenBracket)?;
+                        while !self.check(&Token::CloseBracket) {
+                            let dep = match self.peek_token().clone() {
+                                Token::String(s) | Token::Identifier(s) => {
+                                    self.advance();
+                                    s.trim().to_string()
+                                }
+                                other => {
+                                    return Err(self.err_at_current(format!(
+                                        "se esperaba dependencia en INDICE, se encontró {}",
+                                        other.kind_name()
+                                    )))
+                                }
+                            };
+                            if !dep.is_empty() {
+                                deps.push(dep);
+                            }
+                            if !self.consume_optional(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::CloseBracket)?;
+                    }
+                    "capacidades" | "capabilities" => {
+                        self.consume_optional(&Token::Colon);
+                        capacidades = self.parse_capability_list()?;
+                    }
+                    "puede_llamar" | "puedellamar" | "can_call" => {
+                        self.consume_optional(&Token::Colon);
+                        puede_llamar = self.parse_capability_list()?;
+                    }
+                    "no_puede_llamar" | "nopuedellamar" | "cannot_call" => {
+                        self.consume_optional(&Token::Colon);
+                        no_puede_llamar = self.parse_capability_list()?;
+                    }
+                    _ => {
+                        self.consume_optional(&Token::Colon);
+                        if self.consume_optional(&Token::OpenBracket) {
+                            while !self.check(&Token::CloseBracket) && !self.check_eof() {
+                                self.advance();
+                            }
+                            self.expect(&Token::CloseBracket)?;
+                        } else if !self.check(&Token::Bar)
+                            && !self.check(&Token::Semicolon)
+                            && !self.check(&Token::Newline)
+                            && !self.check_eof()
+                        {
+                            self.advance();
+                        }
+                    }
+                }
+            }
+
+            self.consume_optional(&Token::Semicolon);
+            modules.push(ModuleEntry {
+                name,
+                hash,
+                size_bytes,
+                deps,
+                capacidades,
+                puede_llamar,
+                no_puede_llamar,
+            });
+        }
+
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(
+            StatementKind::Index(IndexBlock { modules }),
+            start,
+        ))
+    }
+
+    fn parse_indice_hash(&mut self) -> Result<String, ParseError> {
+        if let Token::String(s) = self.peek_token().clone() {
+            self.advance();
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(self.err_at_current("hash vacío en INDICE"));
+            }
+            return Ok(trimmed);
+        }
+
+        let mut parts = String::new();
+        while !self.check(&Token::Bar)
+            && !self.check(&Token::Semicolon)
+            && !self.check(&Token::Newline)
+            && !self.check_eof()
+        {
+            match self.peek_token().clone() {
+                Token::Identifier(s) => {
+                    parts.push_str(&s);
+                    self.advance();
+                }
+                Token::Integer(i) => {
+                    let span_len = self.current_span().len as usize;
+                    let s = if i >= 0 && span_len > 0 {
+                        format!("{:0>width$}", i, width = span_len)
+                    } else {
+                        i.to_string()
+                    };
+                    parts.push_str(&s);
+                    self.advance();
+                }
+                Token::Colon => {
+                    parts.push(':');
+                    self.advance();
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "token inválido '{}' en hash de INDICE",
+                        other.kind_name()
+                    )))
+                }
+            }
+        }
+        let trimmed = parts.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(self.err_at_current("se esperaba hash en INDICE"));
+        }
+        Ok(trimmed)
+    }
+
+    fn parse_indice_size(&mut self) -> Result<u64, ParseError> {
+        let has_colon = self.consume_optional(&Token::Colon);
+        let has_bracket = !has_colon && self.consume_optional(&Token::OpenBracket);
+        if !has_colon && !has_bracket {
+            return Err(self.err_at_current("se esperaba ':' o '[' después de size en INDICE"));
+        }
+
+        let raw = match self.peek_token().clone() {
+            Token::String(s) | Token::Identifier(s) => {
+                self.advance();
+                s
+            }
+            Token::Integer(i) => {
+                self.advance();
+                if let Some(unit) = self.peek_identifier().map(|s| s.to_string()) {
+                    self.advance();
+                    format!("{}{}", i, unit)
+                } else {
+                    format!("{}B", i)
+                }
+            }
+            Token::Number(n) => {
+                self.advance();
+                if let Some(unit) = self.peek_identifier().map(|s| s.to_string()) {
+                    self.advance();
+                    format!("{}{}", n, unit)
+                } else {
+                    return Err(self.err_at_current("size numérico requiere unidad en INDICE"));
+                }
+            }
+            other => {
+                return Err(self.err_at_current(format!(
+                    "se esperaba tamaño en INDICE, se encontró {}",
+                    other.kind_name()
+                )))
+            }
+        };
+
+        if has_bracket {
+            self.expect(&Token::CloseBracket)?;
+        }
+
+        if let Some(bytes) = parse_memory_budget_bytes(&raw) {
+            return Ok(bytes);
+        }
+        if let Ok(plain) = raw.trim().parse::<u64>() {
+            return Ok(plain);
+        }
+        Err(self.err_at_current(format!("tamaño inválido en INDICE: '{}'", raw)))
+    }
+
+    fn parse_historial(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("HISTORIAL")?;
+        self.expect(&Token::Colon)?;
+
+        let mut seeds = Vec::new();
+        let mut seed_entries = Vec::new();
+        let is_labeled_bracket = self
+            .peek_identifier()
+            .is_some_and(|s| s.eq_ignore_ascii_case("seeds") || s.eq_ignore_ascii_case("seed"))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|st| matches!(st.0, Token::OpenBracket));
+        let is_inline_seed = self
+            .peek_identifier()
+            .is_some_and(|s| s.eq_ignore_ascii_case("seed"))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|st| matches!(st.0, Token::Colon));
+
+        if self.consume_optional(&Token::OpenBracket) {
+            while !self.check(&Token::CloseBracket) {
+                let seed = self.expect_seed_label()?;
+                seeds.push(seed);
+                if !self.consume_optional(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::CloseBracket)?;
+        } else if is_labeled_bracket {
+            loop {
+                self.expect_identifier()?;
+                self.expect(&Token::OpenBracket)?;
+                while !self.check(&Token::CloseBracket) {
+                    let seed = self.expect_seed_label()?;
+                    seeds.push(seed);
+                    if !self.consume_optional(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::CloseBracket)?;
+                if !self.consume_optional(&Token::Bar) {
+                    break;
+                }
+            }
+        } else if !is_inline_seed
+            && !self.check(&Token::Semicolon)
+            && !self.check(&Token::Newline)
+            && !self.check_eof()
+        {
+            loop {
+                let seed = self.expect_seed_label()?;
+                seeds.push(seed);
+                if !self.consume_optional(&Token::Bar) && !self.consume_optional(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+
+        self.consume_optional(&Token::Semicolon);
+
+        while self.has_seed_block_ahead() {
+            self.skip_newlines();
+            self.expect_keyword("SEED")?;
+            self.expect(&Token::Colon)?;
+            let seed = self.parse_seed_fields()?;
+            self.consume_optional(&Token::Semicolon);
+            let label = seed
+                .id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if !seed.changelog.is_empty() {
+                        seed.changelog.clone()
+                    } else {
+                        seed.after_root.clone()
+                    }
+                });
+            if !label.is_empty() {
+                seeds.push(label);
+            }
+            seed_entries.push(seed);
+        }
+
+        Ok(Spanned::new(
+            StatementKind::Historial(HistorialBlock {
+                seeds,
+                seed_entries,
+            }),
+            start,
+        ))
+    }
+
+    fn parse_standalone_seed(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("SEED")?;
+        self.expect(&Token::Colon)?;
+        let seed = self.parse_seed_fields()?;
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Seed(seed), start))
+    }
+
+    fn has_seed_block_ahead(&self) -> bool {
+        let mut idx = self.pos;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if s.eq_ignore_ascii_case("seed") {
+                    return self
+                        .tokens
+                        .get(idx + 1)
+                        .is_some_and(|(next, _)| matches!(next, Token::Colon));
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn is_seed_field_keyword(ident: &str, allow_firma: bool) -> bool {
+        match ident.to_lowercase().as_str() {
+            "id" | "nombre" | "name" | "target" | "before_root" | "beforeroot" | "before"
+            | "after_root" | "afterroot" | "after" | "changelog" | "descripcion"
+            | "descripción" | "description" | "mensaje" | "cambio" | "change" => true,
+            "firma" => allow_firma,
+            _ => false,
+        }
+    }
+
+    fn has_seed_field_ahead(&self, allow_firma: bool) -> bool {
+        let mut idx = self.pos;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if Self::is_seed_field_keyword(s, allow_firma) {
+                    return self.tokens.get(idx + 1).is_some_and(|(next, _)| {
+                        matches!(next, Token::OpenBracket | Token::Colon)
+                    });
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn is_seed_change_field_keyword(ident: &str) -> bool {
+        matches!(
+            ident.to_lowercase().as_str(),
+            "modulo"
+                | "module"
+                | "nombre"
+                | "name"
+                | "hash_old"
+                | "hashold"
+                | "old"
+                | "anterior"
+                | "hash_new"
+                | "hashnew"
+                | "new"
+                | "nuevo"
+                | "patch"
+                | "recurso"
+                | "resource"
+                | "src"
+        )
+    }
+
+    fn has_seed_change_field_ahead(&self, offset: usize) -> bool {
+        let mut idx = offset;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if Self::is_seed_change_field_keyword(s) {
+                    return self
+                        .tokens
+                        .get(idx + 1)
+                        .is_some_and(|(next, _)| matches!(next, Token::OpenBracket));
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn is_seed_firma_field_keyword(ident: &str) -> bool {
+        matches!(
+            ident.to_lowercase().as_str(),
+            "algoritmo"
+                | "algorithm"
+                | "alg"
+                | "hash"
+                | "digest"
+                | "blake3"
+                | "sello"
+                | "firma"
+                | "signature"
+                | "sig"
+                | "publickey"
+                | "public_key"
+                | "clavepublica"
+                | "clave_publica"
+                | "pk"
+        )
+    }
+
+    fn has_seed_firma_field_ahead(&self, offset: usize) -> bool {
+        let mut idx = offset;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if Self::is_seed_firma_field_keyword(s) {
+                    return self
+                        .tokens
+                        .get(idx + 1)
+                        .is_some_and(|(next, _)| matches!(next, Token::OpenBracket));
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn parse_seed_bracket_value(&mut self) -> Result<String, ParseError> {
+        self.expect(&Token::OpenBracket)?;
+        if let Token::String(s) = self.peek_token().clone() {
+            self.advance();
+            self.expect(&Token::CloseBracket)?;
+            return Ok(s);
+        }
+
+        let mut parts = String::new();
+        while !self.check(&Token::CloseBracket) && !self.check_eof() {
+            match self.peek_token().clone() {
+                Token::Identifier(s) | Token::String(s) => {
+                    parts.push_str(&s);
+                    self.advance();
+                }
+                Token::Integer(i) => {
+                    let span_len = self.current_span().len as usize;
+                    let s = if i >= 0 && span_len > 0 {
+                        format!("{:0>width$}", i, width = span_len)
+                    } else {
+                        i.to_string()
+                    };
+                    parts.push_str(&s);
+                    self.advance();
+                }
+                Token::Number(n) => {
+                    parts.push_str(&n.to_string());
+                    self.advance();
+                }
+                Token::Colon => {
+                    parts.push(':');
+                    self.advance();
+                }
+                Token::Minus => {
+                    parts.push('-');
+                    self.advance();
+                }
+                Token::Dot => {
+                    parts.push('.');
+                    self.advance();
+                }
+                Token::Slash => {
+                    parts.push('/');
+                    self.advance();
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "token inválido '{}' en campo de SEED",
+                        other.kind_name()
+                    )));
+                }
+            }
+        }
+        self.expect(&Token::CloseBracket)?;
+        Ok(parts.trim().to_string())
+    }
+
+    fn parse_seed_change(&mut self) -> Result<SeedChange, ParseError> {
+        let has_colon = self.consume_optional(&Token::Colon);
+        let has_outer_bracket = !has_colon && self.consume_optional(&Token::OpenBracket);
+        self.skip_newlines();
+
+        let mut change = SeedChange::default();
+        loop {
+            let key = self.expect_identifier()?;
+            let val = self.parse_seed_bracket_value()?;
+            match key.to_lowercase().as_str() {
+                "modulo" | "module" | "nombre" | "name" => change.module = val,
+                "hash_old" | "hashold" | "old" | "anterior" => change.hash_old = val,
+                "hash_new" | "hashnew" | "new" | "nuevo" => change.hash_new = val,
+                "patch" | "recurso" | "resource" | "src" => change.patch = val,
+                _ => {}
+            }
+
+            if self.check(&Token::Bar) && self.has_seed_change_field_ahead(self.pos + 1) {
+                self.advance();
+                self.skip_newlines();
+                continue;
+            }
+            if self.has_seed_change_field_ahead(self.pos) {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+
+        if has_outer_bracket {
+            self.expect(&Token::CloseBracket)?;
+        }
+        Ok(change)
+    }
+
+    fn parse_seed_firma(&mut self) -> Result<FirmaBlock, ParseError> {
+        let has_colon = self.consume_optional(&Token::Colon);
+        let has_outer_bracket = !has_colon && self.consume_optional(&Token::OpenBracket);
+        self.skip_newlines();
+
+        let mut firma = FirmaBlock::default();
+        loop {
+            let field_key = self.expect_identifier()?;
+            let val_str = self.parse_seed_bracket_value()?;
+            match field_key.to_lowercase().as_str() {
+                "algoritmo" | "algorithm" | "alg" => firma.algoritmo = val_str,
+                "hash" | "digest" | "blake3" => firma.hash = Some(val_str),
+                "sello" | "firma" | "signature" | "sig" => firma.sello = Some(val_str),
+                "publickey" | "public_key" | "clavepublica" | "clave_publica" | "pk" => {
+                    firma.public_key = Some(val_str);
+                }
+                _ => {}
+            }
+
+            if self.check(&Token::Bar) && self.has_seed_firma_field_ahead(self.pos + 1) {
+                self.advance();
+                self.skip_newlines();
+                continue;
+            }
+            if self.has_seed_firma_field_ahead(self.pos) {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+
+        if has_outer_bracket {
+            self.expect(&Token::CloseBracket)?;
+        }
+        Ok(firma)
+    }
+
+    fn parse_seed_fields(&mut self) -> Result<Seed, ParseError> {
+        self.skip_newlines();
+        let mut seed = Seed::default();
+
+        while self.has_seed_field_ahead(seed.firma.is_none()) {
+            let key = self.expect_identifier()?;
+            match key.to_lowercase().as_str() {
+                "id" | "nombre" | "name" => {
+                    seed.id = Some(self.parse_seed_bracket_value()?);
+                }
+                "target" => {
+                    seed.target = self.parse_seed_bracket_value()?;
+                }
+                "before_root" | "beforeroot" | "before" => {
+                    seed.before_root = self.parse_seed_bracket_value()?;
+                }
+                "after_root" | "afterroot" | "after" => {
+                    seed.after_root = self.parse_seed_bracket_value()?;
+                }
+                "changelog" | "descripcion" | "descripción" | "description" | "mensaje" => {
+                    seed.changelog = self.parse_seed_bracket_value()?;
+                }
+                "cambio" | "change" => {
+                    seed.changes.push(self.parse_seed_change()?);
+                }
+                "firma" => {
+                    seed.firma = Some(self.parse_seed_firma()?);
+                }
+                _ => break,
+            }
+
+            if self.check(&Token::Semicolon) {
+                break;
+            }
+            if self.consume_optional(&Token::Bar) {
+                self.skip_newlines();
+                continue;
+            }
+            if self.has_seed_field_ahead(seed.firma.is_none()) {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+
+        Ok(seed)
+    }
+
+    fn expect_seed_label(&mut self) -> Result<String, ParseError> {
+        match self.peek_token().clone() {
+            Token::String(s) | Token::Identifier(s) => {
+                self.advance();
+                Ok(s.trim().to_string())
+            }
+            Token::Integer(i) => {
+                self.advance();
+                Ok(i.to_string())
+            }
+            other => Err(self.err_at_current(format!(
+                "se esperaba seed en HISTORIAL, se encontró {}",
+                other.kind_name()
+            ))),
+        }
+    }
+
+    fn is_telemetria_field_keyword(ident: &str) -> bool {
+        matches!(
+            ident.to_lowercase().as_str(),
+            "proposito"
+                | "propósito"
+                | "purpose"
+                | "destinos"
+                | "destino"
+                | "datos_permitidos"
+                | "datospermitidos"
+                | "dato_permitido"
+                | "datopermitido"
+                | "dato"
+                | "datos_prohibidos"
+                | "datosprohibidos"
+                | "prohibidos"
+                | "frecuencia"
+                | "frequency"
+                | "retencion"
+                | "retención"
+                | "retention"
+                | "consentimiento"
+                | "consent"
+        )
+    }
+
+    fn has_telemetria_field_ahead(&self) -> bool {
+        let mut idx = self.pos;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if Self::is_telemetria_field_keyword(s) {
+                    return self.tokens.get(idx + 1).is_some_and(|(next, _)| {
+                        matches!(next, Token::OpenBracket | Token::Colon)
+                    });
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn is_telemetria_destino_field(ident: &str) -> bool {
+        matches!(
+            ident.to_lowercase().as_str(),
+            "url" | "endpoint" | "destino" | "protocolo" | "protocol" | "firma" | "hash" | "sello"
+        )
+    }
+
+    fn has_telemetria_destino_field_ahead(&self, offset: usize) -> bool {
+        let mut idx = offset;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if Self::is_telemetria_destino_field(s) {
+                    return self
+                        .tokens
+                        .get(idx + 1)
+                        .is_some_and(|(next, _)| matches!(next, Token::OpenBracket));
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn is_telemetria_dato_field(ident: &str) -> bool {
+        matches!(
+            ident.to_lowercase().as_str(),
+            "nombre" | "name" | "dato" | "tipo" | "type" | "rango" | "range"
+        )
+    }
+
+    fn has_telemetria_dato_field_ahead(&self, offset: usize) -> bool {
+        let mut idx = offset;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if Self::is_telemetria_dato_field(s) {
+                    return self
+                        .tokens
+                        .get(idx + 1)
+                        .is_some_and(|(next, _)| matches!(next, Token::OpenBracket));
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn parse_telemetria_scalar_value(&mut self) -> Result<String, ParseError> {
+        if self.check(&Token::OpenBracket) {
+            return self.parse_seed_bracket_value();
+        }
+        if self.consume_optional(&Token::Colon) {
+            self.skip_newlines();
+            if self.check(&Token::OpenBracket) {
+                return self.parse_seed_bracket_value();
+            }
+            match self.peek_token().clone() {
+                Token::String(s) | Token::Identifier(s) => {
+                    self.advance();
+                    return Ok(s.trim().to_string());
+                }
+                Token::Hertz(hz) => {
+                    self.advance();
+                    return Ok(format!("{}Hz", hz));
+                }
+                Token::Integer(i) => {
+                    self.advance();
+                    if let Some(unit) = self.peek_identifier().map(|s| s.to_string()) {
+                        self.advance();
+                        return Ok(format!("{}{}", i, unit));
+                    }
+                    return Ok(i.to_string());
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "valor inválido '{}' en campo de TELEMETRIA",
+                        other.kind_name()
+                    )));
+                }
+            }
+        }
+        Err(self.err_at_current("se esperaba '[' o ':' en campo de TELEMETRIA"))
+    }
+
+    fn parse_telemetria_string_list(&mut self) -> Result<Vec<String>, ParseError> {
+        self.consume_optional(&Token::Colon);
+        self.skip_newlines();
+        let mut items = Vec::new();
+        if self.consume_optional(&Token::OpenBracket) {
+            while !self.check(&Token::CloseBracket) && !self.check_eof() {
+                let s = self.expect_seed_label()?;
+                if !s.is_empty() {
+                    items.push(s);
+                }
+                if !self.consume_optional(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::CloseBracket)?;
+        } else {
+            let s = self.expect_seed_label()?;
+            if !s.is_empty() {
+                items.push(s);
+            }
+        }
+        Ok(items)
+    }
+
+    fn parse_telemetria_single_destino(&mut self) -> Result<TelemetriaDestino, ParseError> {
+        let mut dest = TelemetriaDestino::default();
+        loop {
+            let key = self.expect_identifier()?;
+            let val = self.parse_seed_bracket_value()?;
+            match key.to_lowercase().as_str() {
+                "url" | "endpoint" | "destino" => dest.url = val,
+                "protocolo" | "protocol" => dest.protocolo = val,
+                "firma" | "hash" | "sello" => dest.firma = Some(val),
+                _ => {}
+            }
+
+            if self.check(&Token::Bar) && self.has_telemetria_destino_field_ahead(self.pos + 1) {
+                self.advance();
+                self.skip_newlines();
+                continue;
+            }
+            if self.has_telemetria_destino_field_ahead(self.pos) {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+        Ok(dest)
+    }
+
+    fn parse_telemetria_single_dato(&mut self) -> Result<DatoPermitido, ParseError> {
+        let mut dato = DatoPermitido::default();
+        loop {
+            let key = self.expect_identifier()?;
+            let val = self.parse_seed_bracket_value()?;
+            match key.to_lowercase().as_str() {
+                "nombre" | "name" | "dato" => dato.nombre = val,
+                "tipo" | "type" => dato.tipo = val,
+                "rango" | "range" => dato.rango = Some(val),
+                _ => {}
+            }
+
+            if self.check(&Token::Bar) && self.has_telemetria_dato_field_ahead(self.pos + 1) {
+                self.advance();
+                self.skip_newlines();
+                continue;
+            }
+            if self.has_telemetria_dato_field_ahead(self.pos) {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+        Ok(dato)
+    }
+
+    fn has_subblock_keyword(&self, offset: usize, keyword: &str) -> bool {
+        let mut idx = offset;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline | Token::Comment(_)) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if s.eq_ignore_ascii_case(keyword) {
+                    return self.tokens.get(idx + 1).is_some_and(|(next, _)| {
+                        matches!(next, Token::Colon | Token::OpenBracket)
+                    });
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn parse_telemetria(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_identifier()?;
+        self.expect(&Token::Colon)?;
+        self.skip_newlines();
+
+        let mut block = TelemetriaBlock::default();
+
+        while self.has_telemetria_field_ahead() {
+            let key = self.expect_identifier()?;
+            match key.to_lowercase().as_str() {
+                "proposito" | "propósito" | "purpose" => {
+                    block.proposito = self.parse_telemetria_scalar_value()?;
+                }
+                "frecuencia" | "frequency" => {
+                    block.frecuencia = self.parse_telemetria_scalar_value()?;
+                }
+                "retencion" | "retención" | "retention" => {
+                    block.retencion = self.parse_telemetria_scalar_value()?;
+                }
+                "consentimiento" | "consent" => {
+                    block.consentimiento = self.parse_telemetria_scalar_value()?;
+                }
+                "datos_prohibidos" | "datosprohibidos" | "prohibidos" => {
+                    let list = self.parse_telemetria_string_list()?;
+                    block.datos_prohibidos.extend(list);
+                }
+                "destinos" | "destino" => {
+                    let has_colon = self.consume_optional(&Token::Colon);
+                    let has_outer_bracket =
+                        !has_colon && self.consume_optional(&Token::OpenBracket);
+                    self.skip_newlines();
+                    loop {
+                        if self.has_subblock_keyword(self.pos, "destino") {
+                            self.expect_identifier()?;
+                            if !self.consume_optional(&Token::Colon) {
+                                self.consume_optional(&Token::OpenBracket);
+                            }
+                            self.skip_newlines();
+                            let d = self.parse_telemetria_single_destino()?;
+                            block.destinos.push(d);
+                        } else if self.has_telemetria_destino_field_ahead(self.pos) {
+                            let d = self.parse_telemetria_single_destino()?;
+                            block.destinos.push(d);
+                        } else {
+                            break;
+                        }
+
+                        if self.check(&Token::Bar)
+                            && (self.has_subblock_keyword(self.pos + 1, "destino")
+                                || self.has_telemetria_destino_field_ahead(self.pos + 1))
+                        {
+                            self.advance();
+                            self.skip_newlines();
+                            continue;
+                        }
+                        if self.check(&Token::Comma) {
+                            self.advance();
+                            self.skip_newlines();
+                            continue;
+                        }
+                        if self.has_subblock_keyword(self.pos, "destino") {
+                            self.skip_newlines();
+                            continue;
+                        }
+                        break;
+                    }
+                    if has_outer_bracket {
+                        self.expect(&Token::CloseBracket)?;
+                    }
+                }
+                "datos_permitidos" | "datospermitidos" | "dato_permitido" | "datopermitido"
+                | "dato" => {
+                    let has_colon = self.consume_optional(&Token::Colon);
+                    let has_outer_bracket =
+                        !has_colon && self.consume_optional(&Token::OpenBracket);
+                    self.skip_newlines();
+                    loop {
+                        if self.has_subblock_keyword(self.pos, "dato")
+                            || self.has_subblock_keyword(self.pos, "dato_permitido")
+                        {
+                            self.expect_identifier()?;
+                            if !self.consume_optional(&Token::Colon) {
+                                self.consume_optional(&Token::OpenBracket);
+                            }
+                            self.skip_newlines();
+                            let dp = self.parse_telemetria_single_dato()?;
+                            block.datos_permitidos.push(dp);
+                        } else if self.has_telemetria_dato_field_ahead(self.pos) {
+                            let dp = self.parse_telemetria_single_dato()?;
+                            block.datos_permitidos.push(dp);
+                        } else {
+                            break;
+                        }
+
+                        if self.check(&Token::Bar)
+                            && (self.has_subblock_keyword(self.pos + 1, "dato")
+                                || self.has_subblock_keyword(self.pos + 1, "dato_permitido")
+                                || self.has_telemetria_dato_field_ahead(self.pos + 1))
+                        {
+                            self.advance();
+                            self.skip_newlines();
+                            continue;
+                        }
+                        if self.check(&Token::Comma) {
+                            self.advance();
+                            self.skip_newlines();
+                            continue;
+                        }
+                        if self.has_subblock_keyword(self.pos, "dato")
+                            || self.has_subblock_keyword(self.pos, "dato_permitido")
+                        {
+                            self.skip_newlines();
+                            continue;
+                        }
+                        break;
+                    }
+                    if has_outer_bracket {
+                        self.expect(&Token::CloseBracket)?;
+                    }
+                }
+                _ => break,
+            }
+
+            if self.check(&Token::Semicolon) {
+                break;
+            }
+            if self.consume_optional(&Token::Bar) {
+                self.skip_newlines();
+                continue;
+            }
+            if self.has_telemetria_field_ahead() {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+
+        self.consume_optional(&Token::Semicolon);
+        block.whitelist = build_telemetria_whitelist(
+            &block.destinos,
+            &block.datos_permitidos,
+            &block.datos_prohibidos,
+        );
+        Ok(Spanned::new(StatementKind::Telemetria(block), start))
+    }
+
+    fn parse_recursos(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("RECURSOS")?;
+        self.expect(&Token::Colon)?;
+
+        let mut recursos = RecursosBlock::default();
+        loop {
+            let key = self.expect_identifier()?;
+            self.expect(&Token::OpenBracket)?;
+            let param = self.parse_param()?;
+            let raw_val = match param {
+                Parametro::String(s) | Parametro::Identifier(s) => s,
+                Parametro::Integer(i) => {
+                    if let Some(unit) = self.peek_identifier().map(|s| s.to_string()) {
+                        self.advance();
+                        format!("{}{}", i, unit)
+                    } else {
+                        i.to_string()
+                    }
+                }
+                Parametro::Number(n) => {
+                    if let Some(unit) = self.peek_identifier().map(|s| s.to_string()) {
+                        self.advance();
+                        format!("{}{}", n, unit)
+                    } else {
+                        n.to_string()
+                    }
+                }
+                _ => {
+                    return Err(self.err_at_current(format!(
+                        "valor inválido para campo '{}' en RECURSOS",
+                        key
+                    )))
+                }
+            };
+            self.expect(&Token::CloseBracket)?;
+            let val_str = raw_val.trim().to_string();
+
+            match key.to_lowercase().as_str() {
+                "memoria_max" | "memoriamax" | "memoria" | "memory_max" | "memory" => {
+                    if parse_memory_budget_bytes(&val_str).is_none() {
+                        return Err(self.err_at_current(format!(
+                            "unidad de memoria inválida en RECURSOS ({}): '{}'",
+                            key, val_str
+                        )));
+                    }
+                    recursos.memoria_max = Some(val_str);
+                }
+                "gpu_max" | "gpumax" | "gpu" | "vram_max" | "vram" => {
+                    if parse_memory_budget_bytes(&val_str).is_none() {
+                        return Err(self.err_at_current(format!(
+                            "unidad de GPU inválida en RECURSOS ({}): '{}'",
+                            key, val_str
+                        )));
+                    }
+                    recursos.gpu_max = Some(val_str);
+                }
+                "cpu_max" | "cpumax" | "cpu" => {
+                    if parse_cpu_percent(&val_str).is_none() {
+                        return Err(self.err_at_current(format!(
+                            "porcentaje de CPU inválido en RECURSOS ({}): '{}'",
+                            key, val_str
+                        )));
+                    }
+                    recursos.cpu_max = Some(val_str);
+                }
+                _ => {}
+            }
+
+            if !self.consume_optional(&Token::Bar) {
+                break;
+            }
+        }
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(StatementKind::Recursos(recursos), start))
+    }
+
     fn parse_composicion(&mut self, start: Span) -> Result<Statement, ParseError> {
         self.expect_keyword("COMPOSICION")?;
         self.expect(&Token::Colon)?;
@@ -335,6 +1466,128 @@ impl Parser {
         Ok(Spanned::new(StatementKind::Composicion(capas), start))
     }
 
+    fn is_modulo_field_keyword(key: &str) -> bool {
+        matches!(
+            key.to_lowercase().as_str(),
+            "nombre"
+                | "name"
+                | "tipo"
+                | "type"
+                | "lazy"
+                | "sandbox"
+                | "z"
+                | "zindex"
+                | "depth"
+                | "modo"
+                | "blend"
+                | "blendmode"
+                | "recurso"
+                | "resource"
+                | "src"
+                | "imagen"
+                | "audio"
+                | "modelo"
+                | "capacidades"
+                | "capabilities"
+                | "puede_llamar"
+                | "puedellamar"
+                | "can_call"
+                | "no_puede_llamar"
+                | "nopuedellamar"
+                | "cannot_call"
+        )
+    }
+
+    fn has_modulo_field_ahead(&self) -> bool {
+        let mut idx = self.pos;
+        while let Some((tok, _)) = self.tokens.get(idx) {
+            if matches!(tok, Token::Newline) {
+                idx += 1;
+                continue;
+            }
+            if let Token::Identifier(s) = tok {
+                if Self::is_modulo_field_keyword(s) {
+                    return self.tokens.get(idx + 1).is_some_and(|(next, _)| {
+                        matches!(next, Token::OpenBracket | Token::Colon)
+                    });
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn parse_capability_token_str(&mut self) -> Result<String, ParseError> {
+        if let Token::String(s) = self.peek_token().clone() {
+            self.advance();
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(self.err_at_current("entrada vacía en lista de capacidades"));
+            }
+            return Ok(trimmed);
+        }
+        let mut buf = String::new();
+        while !self.check(&Token::Comma)
+            && !self.check(&Token::OpenBracket)
+            && !self.check(&Token::CloseBracket)
+            && !self.check(&Token::Bar)
+            && !self.check(&Token::Semicolon)
+            && !self.check(&Token::Newline)
+            && !self.check_eof()
+        {
+            match self.peek_token().clone() {
+                Token::Identifier(s) => {
+                    buf.push_str(&s);
+                    self.advance();
+                }
+                Token::Integer(i) => {
+                    buf.push_str(&i.to_string());
+                    self.advance();
+                }
+                Token::Colon => {
+                    buf.push(':');
+                    self.advance();
+                }
+                Token::Dot => {
+                    buf.push('.');
+                    self.advance();
+                }
+                Token::Minus => {
+                    buf.push('-');
+                    self.advance();
+                }
+                Token::Slash => {
+                    buf.push('/');
+                    self.advance();
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "token inesperado {} en capacidad o llamada",
+                        other.kind_name()
+                    )));
+                }
+            }
+        }
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(self.err_at_current("se esperaba capacidad o llamada"));
+        }
+        Ok(trimmed)
+    }
+
+    fn parse_capability_list(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(&Token::OpenBracket)?;
+        let mut items = Vec::new();
+        while !self.check(&Token::CloseBracket) {
+            items.push(self.parse_capability_token_str()?);
+            if !self.consume_optional(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::CloseBracket)?;
+        Ok(items)
+    }
+
     fn parse_modulo_fields(&mut self) -> Result<ModuloItem, ParseError> {
         let mut nombre = "Modulo".to_string();
         let mut tipo = "app".to_string();
@@ -343,55 +1596,132 @@ impl Parser {
         let mut z = 0i32;
         let mut recurso = String::new();
         let mut modo: Option<String> = None;
+        let mut capacidades: Vec<String> = Vec::new();
+        let mut puede_llamar: Vec<String> = Vec::new();
+        let mut no_puede_llamar: Vec<String> = Vec::new();
 
-        loop {
-            let field_key = self.expect_identifier()?;
-            self.expect(&Token::OpenBracket)?;
-            let param = self.parse_param()?;
-            self.expect(&Token::CloseBracket)?;
+        // Soportar forma multilínea/nominal: `MODULO: confirmacion_transaccion`
+        let is_bare_name = matches!(self.peek_token(), Token::Identifier(_) | Token::String(_))
+            && !self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|(t, _)| matches!(t, Token::OpenBracket | Token::Colon));
 
-            let val_str = match &param {
-                Parametro::String(s) | Parametro::Identifier(s) => s.clone(),
-                Parametro::Integer(i) => i.to_string(),
-                Parametro::Number(n) => n.to_string(),
-                _ => String::new(),
-            };
-            let lower = val_str.trim().to_lowercase();
-
-            match field_key.to_lowercase().as_str() {
-                "nombre" | "name" => nombre = val_str,
-                "tipo" | "type" => tipo = val_str,
-                "lazy" => {
-                    if matches!(lower.as_str(), "false" | "0" | "no") {
-                        lazy = false;
-                    } else if matches!(lower.as_str(), "true" | "1" | "si") {
-                        lazy = true;
-                    }
+        if is_bare_name {
+            match self.peek_token().clone() {
+                Token::Identifier(s) | Token::String(s) => {
+                    nombre = s.trim().to_string();
+                    self.advance();
                 }
-                "sandbox" => {
-                    if matches!(lower.as_str(), "false" | "0" | "no") {
-                        sandbox = false;
-                    } else if matches!(lower.as_str(), "true" | "1" | "si") {
-                        sandbox = true;
-                    }
-                }
-                "z" | "zindex" | "depth" => {
-                    if let Parametro::Integer(i) = param {
-                        z = i as i32;
-                    } else if let Ok(i) = val_str.parse::<i32>() {
-                        z = i;
-                    }
-                }
-                "modo" | "blend" | "blendmode" => modo = Some(val_str),
-                "recurso" | "resource" | "src" | "imagen" | "audio" | "modelo" => recurso = val_str,
                 _ => {}
             }
-
-            if !self.consume_optional(&Token::Bar) {
-                break;
+            let _ = self.consume_optional(&Token::Bar);
+            if self.has_modulo_field_ahead() {
+                self.skip_newlines();
+            } else {
+                let hash = Some(compute_module_hash(&recurso));
+                return Ok(ModuloItem {
+                    nombre,
+                    tipo,
+                    lazy,
+                    sandbox,
+                    z,
+                    recurso,
+                    modo,
+                    activo: !lazy,
+                    hash,
+                    capacidades,
+                    puede_llamar,
+                    no_puede_llamar,
+                    restringido: false,
+                });
             }
         }
 
+        loop {
+            let field_key = self.expect_identifier()?;
+            let key_lower = field_key.to_lowercase();
+
+            if matches!(
+                key_lower.as_str(),
+                "capacidades"
+                    | "capabilities"
+                    | "puede_llamar"
+                    | "puedellamar"
+                    | "can_call"
+                    | "no_puede_llamar"
+                    | "nopuedellamar"
+                    | "cannot_call"
+            ) {
+                self.consume_optional(&Token::Colon);
+                let list = self.parse_capability_list()?;
+                match key_lower.as_str() {
+                    "capacidades" | "capabilities" => capacidades = list,
+                    "puede_llamar" | "puedellamar" | "can_call" => puede_llamar = list,
+                    "no_puede_llamar" | "nopuedellamar" | "cannot_call" => {
+                        no_puede_llamar = list;
+                    }
+                    _ => {}
+                }
+            } else {
+                self.expect(&Token::OpenBracket)?;
+                let param = self.parse_param()?;
+                self.expect(&Token::CloseBracket)?;
+
+                let val_str = match &param {
+                    Parametro::String(s) | Parametro::Identifier(s) => s.clone(),
+                    Parametro::Integer(i) => i.to_string(),
+                    Parametro::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                let lower = val_str.trim().to_lowercase();
+
+                match key_lower.as_str() {
+                    "nombre" | "name" => nombre = val_str,
+                    "tipo" | "type" => tipo = val_str,
+                    "lazy" => {
+                        if matches!(lower.as_str(), "false" | "0" | "no") {
+                            lazy = false;
+                        } else if matches!(lower.as_str(), "true" | "1" | "si") {
+                            lazy = true;
+                        }
+                    }
+                    "sandbox" => {
+                        if matches!(lower.as_str(), "false" | "0" | "no") {
+                            sandbox = false;
+                        } else if matches!(lower.as_str(), "true" | "1" | "si") {
+                            sandbox = true;
+                        }
+                    }
+                    "z" | "zindex" | "depth" => {
+                        if let Parametro::Integer(i) = param {
+                            z = i as i32;
+                        } else if let Ok(i) = val_str.parse::<i32>() {
+                            z = i;
+                        }
+                    }
+                    "modo" | "blend" | "blendmode" => modo = Some(val_str),
+                    "recurso" | "resource" | "src" | "imagen" | "audio" | "modelo" => {
+                        recurso = val_str;
+                    }
+                    _ => {}
+                }
+            }
+
+            if self.consume_optional(&Token::Bar) {
+                self.skip_newlines();
+                continue;
+            }
+            if self.has_modulo_field_ahead() {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+
+        let restringido =
+            !capacidades.is_empty() || !puede_llamar.is_empty() || !no_puede_llamar.is_empty();
+        let hash = Some(compute_module_hash(&recurso));
         Ok(ModuloItem {
             nombre,
             tipo,
@@ -401,6 +1731,11 @@ impl Parser {
             recurso,
             modo,
             activo: !lazy,
+            hash,
+            capacidades,
+            puede_llamar,
+            no_puede_llamar,
+            restringido,
         })
     }
 
@@ -435,6 +1770,73 @@ impl Parser {
         let modulo = self.parse_modulo_fields()?;
         self.consume_optional(&Token::Semicolon);
         Ok(Spanned::new(StatementKind::Modulos(vec![modulo]), start))
+    }
+
+    fn parse_module_call(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("LLAMAR")?;
+        self.expect(&Token::Colon)?;
+
+        let mut module = String::new();
+        let mut action = String::new();
+        let mut required_capability: Option<String> = None;
+
+        let is_bracketed = self
+            .tokens
+            .get(self.pos + 1)
+            .is_some_and(|(t, _)| matches!(t, Token::OpenBracket));
+
+        if is_bracketed {
+            loop {
+                let key = self.expect_identifier()?.to_lowercase();
+                self.expect(&Token::OpenBracket)?;
+                let val = self.parse_capability_token_str()?;
+                self.expect(&Token::CloseBracket)?;
+                match key.as_str() {
+                    "modulo" | "module" | "origen" => module = val,
+                    "accion" | "acción" | "action" | "destino" => action = val,
+                    "capacidad" | "capability" => required_capability = Some(val),
+                    _ => {}
+                }
+                if !self.consume_optional(&Token::Bar) {
+                    break;
+                }
+            }
+        } else {
+            module = match self.peek_token().clone() {
+                Token::String(s) | Token::Identifier(s) => {
+                    self.advance();
+                    s.trim().to_string()
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "se esperaba módulo en LLAMAR, se encontró {}",
+                        other.kind_name()
+                    )));
+                }
+            };
+            self.expect(&Token::Arrow)?;
+            action = self.parse_capability_token_str()?;
+            if self.consume_optional(&Token::Bar) {
+                let cap_or_key = self.parse_capability_token_str()?;
+                if self.consume_optional(&Token::OpenBracket) {
+                    let cap = self.parse_capability_token_str()?;
+                    self.expect(&Token::CloseBracket)?;
+                    required_capability = Some(cap);
+                } else {
+                    required_capability = Some(cap_or_key);
+                }
+            }
+        }
+
+        self.consume_optional(&Token::Semicolon);
+        Ok(Spanned::new(
+            StatementKind::ModuleCall(ModuleCallExpr {
+                module,
+                action,
+                required_capability,
+            }),
+            start,
+        ))
     }
 
     fn parse_invariant(&mut self, start: Span) -> Result<Statement, ParseError> {
@@ -1162,6 +2564,721 @@ impl Parser {
         }
     }
 
+    // ---- UI / K-CSS (Fase A: Rosa de los Vientos + Aire + Ui:) ----
+
+    fn token_to_wind_rose_slot(tok: &Token) -> Option<WindRoseSlot> {
+        match tok {
+            Token::WindRoseNorth => Some(WindRoseSlot::North),
+            Token::WindRoseNorthSub => Some(WindRoseSlot::NorthSub),
+            Token::WindRoseWest => Some(WindRoseSlot::West),
+            Token::WindRoseWestTotal => Some(WindRoseSlot::WestTotal),
+            Token::WindRoseCenter => Some(WindRoseSlot::Center),
+            Token::WindRoseEast => Some(WindRoseSlot::East),
+            Token::WindRoseSouth => Some(WindRoseSlot::South),
+            _ => None,
+        }
+    }
+
+    fn peek_wind_rose_slot(&self) -> Option<WindRoseSlot> {
+        Self::token_to_wind_rose_slot(self.peek_token())
+    }
+
+    fn peek_wind_rose_slot_at(&self, offset: usize) -> Option<WindRoseSlot> {
+        self.tokens
+            .get(self.pos + offset)
+            .and_then(|(t, _)| Self::token_to_wind_rose_slot(t))
+    }
+
+    fn parse_ui_section(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("UI")?;
+        self.expect(&Token::Colon)?;
+        let name = self.expect_identifier()?;
+        let mut section = KokoUiSection {
+            name,
+            ..KokoUiSection::default()
+        };
+
+        if self.check(&Token::OpenBracket) {
+            section.window_controls = Some(self.parse_ui_header_bracket_tag()?);
+        }
+        self.consume_optional(&Token::Semicolon);
+
+        loop {
+            self.skip_newlines();
+            if self.check_eof() {
+                break;
+            }
+            if self.check(&Token::GlyphMap) {
+                if self.peek_wind_rose_slot_at(1).is_some() {
+                    self.parse_ui_map_wind_rose_line(&mut section)?;
+                } else {
+                    self.parse_ui_map_bracket_line(&mut section)?;
+                }
+            } else if self.peek_wind_rose_slot().is_some() {
+                self.parse_ui_wind_rose_line(&mut section)?;
+            } else if self.check(&Token::GlyphVertical) || self.check(&Token::GlyphHorizontal) {
+                let gl = self.parse_ui_glyph_layout_line()?;
+                Self::apply_modifiers_to_section(&mut section, &gl.modifiers, false);
+                section.glyph_layouts.push(gl);
+            } else if self.check(&Token::Modifier(String::new())) {
+                let mods = self.parse_ui_modifiers()?;
+                Self::apply_modifiers_to_section(&mut section, &mods, true);
+                self.consume_optional(&Token::Semicolon);
+            } else {
+                break;
+            }
+        }
+
+        Ok(Spanned::new(
+            StatementKind::UiSection(Box::new(section)),
+            start,
+        ))
+    }
+
+    fn parse_standalone_wind_rose_section(&mut self, start: Span) -> Result<Statement, ParseError> {
+        let mut section = KokoUiSection {
+            name: "default".to_string(),
+            ..KokoUiSection::default()
+        };
+        if self.check(&Token::GlyphMap) {
+            self.parse_ui_map_wind_rose_line(&mut section)?;
+        } else {
+            self.parse_ui_wind_rose_line(&mut section)?;
+        }
+        Ok(Spanned::new(
+            StatementKind::UiSection(Box::new(section)),
+            start,
+        ))
+    }
+
+    fn parse_ui_header_bracket_tag(&mut self) -> Result<String, ParseError> {
+        self.expect(&Token::OpenBracket)?;
+        let mut parts = Vec::new();
+        while !self.check(&Token::CloseBracket) {
+            if self.check(&Token::Newline) || self.check_eof() {
+                return Err(self.err_at_current("corchete de cabecera UI sin cierre ']'"));
+            }
+            let part = match self.peek_token().clone() {
+                Token::AirDash(n) => "-".repeat(n as usize),
+                Token::Minus => "-".to_string(),
+                Token::WindowSquare => "▢".to_string(),
+                Token::Identifier(s) | Token::String(s) => s,
+                Token::Integer(i) => i.to_string(),
+                Token::Number(n) => n.to_string(),
+                other => other.kind_name().trim_matches('\'').to_string(),
+            };
+            parts.push(part);
+            self.advance();
+        }
+        self.expect(&Token::CloseBracket)?;
+        Ok(parts.join(" "))
+    }
+
+    fn parse_ui_map_wind_rose_line(
+        &mut self,
+        section: &mut KokoUiSection,
+    ) -> Result<(), ParseError> {
+        self.expect(&Token::GlyphMap)?;
+        while let Some(slot) = self.peek_wind_rose_slot() {
+            self.advance();
+            section.wind_rose.ensure_slot_declared(slot);
+        }
+        let mods = self.parse_ui_modifiers()?;
+        Self::apply_modifiers_to_section(section, &mods, true);
+        self.consume_optional(&Token::Semicolon);
+        Ok(())
+    }
+
+    fn parse_ui_map_bracket_line(&mut self, section: &mut KokoUiSection) -> Result<(), ParseError> {
+        self.expect(&Token::GlyphMap)?;
+        self.expect(&Token::OpenBracket)?;
+        let mut secs = vec![self.parse_ui_map_section_node(section)?];
+        while self.consume_optional(&Token::Slash) {
+            secs.push(self.parse_ui_map_section_node(section)?);
+        }
+        self.expect(&Token::CloseBracket)?;
+        let mods = self.parse_ui_modifiers()?;
+        Self::apply_modifiers_to_section(section, &mods, true);
+        self.consume_optional(&Token::Semicolon);
+        section.map_sections.extend(secs);
+        Ok(())
+    }
+
+    fn parse_ui_map_section_node(
+        &mut self,
+        section: &mut KokoUiSection,
+    ) -> Result<LayoutSection, ParseError> {
+        if self.check(&Token::OpenBracket) {
+            self.advance();
+            let mut children = vec![self.parse_ui_map_section_node(section)?];
+            while self.consume_optional(&Token::Slash) {
+                children.push(self.parse_ui_map_section_node(section)?);
+            }
+            self.expect(&Token::CloseBracket)?;
+            Ok(LayoutSection {
+                name: "(grupo)".into(),
+                children,
+                is_leaf: false,
+            })
+        } else {
+            let name = self.expect_identifier()?;
+            let mods = self.parse_ui_modifiers()?;
+            Self::apply_modifiers_to_section(section, &mods, false);
+            Ok(LayoutSection {
+                name,
+                children: Vec::new(),
+                is_leaf: true,
+            })
+        }
+    }
+
+    fn parse_ui_wind_rose_line(&mut self, section: &mut KokoUiSection) -> Result<(), ParseError> {
+        let Some(slot) = self.peek_wind_rose_slot() else {
+            return Err(self.err_at_current("se esperaba glifo de Rosa de los Vientos"));
+        };
+        self.advance();
+
+        if self.consume_optional(&Token::Colon) {
+            let content = self.parse_ui_content_until(false)?;
+            Self::apply_modifiers_to_section(section, &content.modifiers, false);
+            section.wind_rose.set_slot(slot, content);
+            self.consume_optional(&Token::Semicolon);
+        } else if self.consume_optional(&Token::Gt) {
+            let mut cond_words = Vec::new();
+            while !self.check(&Token::Gt) {
+                if self.check(&Token::Newline) || self.check_eof() {
+                    return Err(self.err_at_current("se esperaba '>' en mutación responsiva de UI"));
+                }
+                match self.peek_token().clone() {
+                    Token::Identifier(s) | Token::String(s) => {
+                        cond_words.push(s);
+                        self.advance();
+                    }
+                    Token::Integer(i) => {
+                        cond_words.push(i.to_string());
+                        self.advance();
+                    }
+                    other => {
+                        return Err(self.err_at_current(format!(
+                            "token inesperado '{}' en condición responsiva",
+                            other.kind_name()
+                        )))
+                    }
+                }
+            }
+            self.expect(&Token::Gt)?;
+            let target_slot = self.peek_wind_rose_slot().ok_or_else(|| {
+                self.err_at_current("se esperaba slot destino de Rosa de los Vientos tras '>'")
+            })?;
+            self.advance();
+            let modifiers = self.parse_ui_modifiers()?;
+            Self::apply_modifiers_to_section(section, &modifiers, true);
+            section.wind_rose.ensure_slot_declared(slot);
+            section.wind_rose.ensure_slot_declared(target_slot);
+            section.responsive.push(ResponsiveMutation {
+                source_slot: slot,
+                condition: cond_words.join(" "),
+                target_slot,
+                modifiers,
+            });
+            self.consume_optional(&Token::Semicolon);
+        } else {
+            section.wind_rose.ensure_slot_declared(slot);
+            while let Some(next_slot) = self.peek_wind_rose_slot() {
+                self.advance();
+                section.wind_rose.ensure_slot_declared(next_slot);
+            }
+            let mods = self.parse_ui_modifiers()?;
+            Self::apply_modifiers_to_section(section, &mods, true);
+            self.consume_optional(&Token::Semicolon);
+        }
+        Ok(())
+    }
+
+    fn parse_ui_content_until(
+        &mut self,
+        stop_at_close_bracket: bool,
+    ) -> Result<UiContent, ParseError> {
+        let mut items: Vec<UiContentItem> = Vec::new();
+        let mut modifiers: Vec<UiModifier> = Vec::new();
+        let mut pending_words: Vec<String> = Vec::new();
+        let mut raw_parts: Vec<String> = Vec::new();
+
+        let flush_words = |words: &mut Vec<String>, out: &mut Vec<UiContentItem>| {
+            if !words.is_empty() {
+                out.push(UiContentItem::Text(words.join(" ")));
+                words.clear();
+            }
+        };
+
+        loop {
+            if self.check(&Token::Newline) || self.check(&Token::Semicolon) || self.check_eof() {
+                break;
+            }
+            if stop_at_close_bracket && self.check(&Token::CloseBracket) {
+                break;
+            }
+
+            if let Some(slot) = self.peek_wind_rose_slot() {
+                flush_words(&mut pending_words, &mut items);
+                self.advance();
+                items.push(UiContentItem::SlotRef(slot));
+                raw_parts.push(slot.symbol().to_string());
+                continue;
+            }
+
+            match self.peek_token().clone() {
+                Token::AirDash(dashes) => {
+                    flush_words(&mut pending_words, &mut items);
+                    self.advance();
+                    items.push(UiContentItem::Air {
+                        scale: AirScale::from_dashes(dashes),
+                        dashes,
+                    });
+                    raw_parts.push("-".repeat(dashes as usize));
+                }
+                Token::Minus => {
+                    flush_words(&mut pending_words, &mut items);
+                    self.advance();
+                    items.push(UiContentItem::Air {
+                        scale: AirScale::Zero,
+                        dashes: 1,
+                    });
+                    raw_parts.push("-".to_string());
+                }
+                Token::Identifier(w) | Token::String(w) => {
+                    raw_parts.push(w.clone());
+                    pending_words.push(w);
+                    self.advance();
+                }
+                Token::Integer(i) => {
+                    let s = i.to_string();
+                    raw_parts.push(s.clone());
+                    pending_words.push(s);
+                    self.advance();
+                }
+                Token::Number(n) => {
+                    let s = n.to_string();
+                    raw_parts.push(s.clone());
+                    pending_words.push(s);
+                    self.advance();
+                }
+                Token::OpenParen => {
+                    let options = self.parse_ui_paren_options()?;
+                    let label = pending_words.join(" ");
+                    pending_words.clear();
+                    raw_parts.push(format!("{}({})", label, options.join(", ")));
+                    items.push(UiContentItem::Widget {
+                        label,
+                        options,
+                        modifiers: Vec::new(),
+                    });
+                }
+                Token::OpenBracket => {
+                    flush_words(&mut pending_words, &mut items);
+                    self.advance();
+                    let inner = self.parse_ui_content_until(true)?;
+                    self.expect(&Token::CloseBracket)?;
+                    raw_parts.push(format!("[{}]", inner.raw));
+                    modifiers.extend(inner.modifiers);
+                    items.push(UiContentItem::Group(inner.items));
+                }
+                Token::Modifier(_) => {
+                    flush_words(&mut pending_words, &mut items);
+                    let m = self.parse_ui_modifier()?;
+                    raw_parts.push(format!("~{}", m.key));
+                    modifiers.push(m);
+                }
+                Token::Bar | Token::Slash | Token::Comma | Token::Colon => {
+                    flush_words(&mut pending_words, &mut items);
+                    self.advance();
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "token inesperado {} dentro de contenido UI",
+                        other.kind_name()
+                    )));
+                }
+            }
+        }
+
+        flush_words(&mut pending_words, &mut items);
+        Ok(UiContent {
+            raw: raw_parts.join(" "),
+            items,
+            modifiers,
+        })
+    }
+
+    fn parse_ui_paren_options(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(&Token::OpenParen)?;
+        let mut options = Vec::new();
+        let mut current = Vec::new();
+        while !self.check(&Token::CloseParen) {
+            if self.check(&Token::Newline) || self.check_eof() {
+                return Err(self.err_at_current("paréntesis '(' sin cierre ')' en item UI"));
+            }
+            if self.consume_optional(&Token::Comma) {
+                if !current.is_empty() {
+                    options.push(current.join(" "));
+                    current.clear();
+                }
+                continue;
+            }
+            match self.peek_token().clone() {
+                Token::Identifier(s) | Token::String(s) => {
+                    current.push(s);
+                    self.advance();
+                }
+                Token::Integer(i) => {
+                    current.push(i.to_string());
+                    self.advance();
+                }
+                Token::Number(n) => {
+                    current.push(n.to_string());
+                    self.advance();
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "token inesperado {} dentro de opciones '(...)'",
+                        other.kind_name()
+                    )));
+                }
+            }
+        }
+        if !current.is_empty() {
+            options.push(current.join(" "));
+        }
+        self.expect(&Token::CloseParen)?;
+        Ok(options)
+    }
+
+    fn parse_ui_glyph_layout_line(&mut self) -> Result<UiGlyphLayout, ParseError> {
+        let orientation = if self.check(&Token::GlyphVertical) {
+            self.advance();
+            UiGlyphOrientation::Vertical
+        } else if self.check(&Token::GlyphHorizontal) {
+            self.advance();
+            UiGlyphOrientation::Horizontal
+        } else {
+            return Err(self.err_at_current("se esperaba glifo de layout '•|' o '•-'"));
+        };
+
+        let mut columns: Option<u8> = None;
+        if self.consume_optional(&Token::Colon) {
+            if self.check(&Token::Integer(0)) {
+                columns = Some(self.expect_integer()? as u8);
+                self.consume_optional(&Token::Colon);
+            }
+        } else if self.check(&Token::Integer(0)) {
+            columns = Some(self.expect_integer()? as u8);
+            self.consume_optional(&Token::Colon);
+        }
+
+        let mut items: Vec<UiContentItem> = Vec::new();
+        let mut modifiers: Vec<UiModifier> = Vec::new();
+
+        loop {
+            let mut label_words: Vec<String> = Vec::new();
+            let mut options: Vec<String> = Vec::new();
+            let mut has_paren = false;
+            let mut item_mods: Vec<UiModifier> = Vec::new();
+
+            loop {
+                if self.check(&Token::Bar)
+                    || self.check(&Token::Newline)
+                    || self.check(&Token::Semicolon)
+                    || self.check_eof()
+                {
+                    break;
+                }
+                match self.peek_token().clone() {
+                    Token::Identifier(w) | Token::String(w) => {
+                        label_words.push(w);
+                        self.advance();
+                    }
+                    Token::Integer(i) => {
+                        label_words.push(i.to_string());
+                        self.advance();
+                    }
+                    Token::Number(n) => {
+                        label_words.push(n.to_string());
+                        self.advance();
+                    }
+                    Token::OpenParen => {
+                        options = self.parse_ui_paren_options()?;
+                        has_paren = true;
+                    }
+                    Token::AirDash(dashes) => {
+                        if !label_words.is_empty() || has_paren {
+                            items.push(UiContentItem::Widget {
+                                label: label_words.join(" "),
+                                options: std::mem::take(&mut options),
+                                modifiers: std::mem::take(&mut item_mods),
+                            });
+                            label_words.clear();
+                            has_paren = false;
+                        }
+                        self.advance();
+                        items.push(UiContentItem::Air {
+                            scale: AirScale::from_dashes(dashes),
+                            dashes,
+                        });
+                    }
+                    Token::Modifier(_) => {
+                        let m = self.parse_ui_modifier()?;
+                        item_mods.push(m.clone());
+                        modifiers.push(m);
+                    }
+                    other => {
+                        return Err(self.err_at_current(format!(
+                            "token inesperado {} en barra de layout UI",
+                            other.kind_name()
+                        )));
+                    }
+                }
+            }
+
+            if !label_words.is_empty() || has_paren {
+                items.push(UiContentItem::Widget {
+                    label: label_words.join(" "),
+                    options,
+                    modifiers: item_mods,
+                });
+            }
+
+            if !self.consume_optional(&Token::Bar) {
+                break;
+            }
+        }
+        self.consume_optional(&Token::Semicolon);
+
+        Ok(UiGlyphLayout {
+            orientation,
+            columns,
+            items,
+            modifiers,
+        })
+    }
+
+    fn parse_ui_modifiers(&mut self) -> Result<Vec<UiModifier>, ParseError> {
+        let mut mods = Vec::new();
+        while self.check(&Token::Modifier(String::new())) {
+            mods.push(self.parse_ui_modifier()?);
+        }
+        Ok(mods)
+    }
+
+    fn parse_ui_modifier(&mut self) -> Result<UiModifier, ParseError> {
+        let Token::Modifier(key) = self.peek_token().clone() else {
+            return Err(self.err_at_current("se esperaba modificador (~)"));
+        };
+        self.advance();
+
+        let mut value: Option<String> = None;
+        let mut numeric_value: Option<i64> = None;
+
+        if self.consume_optional(&Token::Colon) {
+            match self.peek_token().clone() {
+                Token::Integer(i) => {
+                    self.advance();
+                    value = Some(i.to_string());
+                    numeric_value = Some(i);
+                }
+                Token::Number(n) => {
+                    self.advance();
+                    value = Some(n.to_string());
+                }
+                Token::String(s) => {
+                    self.advance();
+                    value = Some(s);
+                }
+                Token::Identifier(first) => {
+                    let mut val = first;
+                    let mut last_end = self.current_span().offset + self.current_span().len;
+                    self.advance();
+
+                    while !self.check_eof() {
+                        let dash_span = self.current_span();
+                        let is_single_dash =
+                            matches!(self.peek_token(), Token::AirDash(1) | Token::Minus)
+                                && dash_span.offset == last_end;
+                        if !is_single_dash {
+                            break;
+                        }
+                        self.advance();
+                        val.push('-');
+                        last_end = dash_span.offset + dash_span.len;
+                        let part_span = self.current_span();
+                        if let (true, Token::Identifier(part)) =
+                            (part_span.offset == last_end, self.peek_token().clone())
+                        {
+                            self.advance();
+                            val.push_str(&part);
+                            last_end = part_span.offset + part_span.len;
+                        }
+                    }
+                    value = Some(val);
+                }
+                Token::OpenBracket => {
+                    value = Some(self.parse_ui_modifier_bracket(&key)?);
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "valor inesperado {} después de '~{}:'",
+                        other.kind_name(),
+                        key
+                    )));
+                }
+            }
+        }
+
+        Ok(UiModifier {
+            key,
+            value,
+            numeric_value,
+        })
+    }
+
+    fn parse_ui_modifier_bracket(&mut self, key: &str) -> Result<String, ParseError> {
+        let open_span = self.current_span();
+        self.expect(&Token::OpenBracket)?;
+        let mut depth: usize = 1;
+        let mut inner = String::new();
+        let mut last_end = open_span.offset + open_span.len;
+
+        while depth > 0 {
+            if self.check(&Token::Newline) || self.check_eof() {
+                return Err(self.err_at_current(format!(
+                    "corchete '[' sin cierre ']' en modificador '~{}:'",
+                    key
+                )));
+            }
+            let span = self.current_span();
+            match self.peek_token().clone() {
+                Token::OpenBracket => {
+                    depth += 1;
+                    inner.push('[');
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::CloseBracket => {
+                    depth -= 1;
+                    self.advance();
+                    if depth > 0 {
+                        inner.push(']');
+                        last_end = span.offset + span.len;
+                    }
+                }
+                Token::Identifier(s) | Token::String(s) => {
+                    if span.offset > last_end && !inner.is_empty() && !inner.ends_with('[') {
+                        inner.push(' ');
+                    }
+                    inner.push_str(&s);
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Integer(i) => {
+                    if span.offset > last_end && !inner.is_empty() && !inner.ends_with('[') {
+                        inner.push(' ');
+                    }
+                    inner.push_str(&i.to_string());
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Number(n) => {
+                    if span.offset > last_end && !inner.is_empty() && !inner.ends_with('[') {
+                        inner.push(' ');
+                    }
+                    inner.push_str(&n.to_string());
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::AirDash(dashes) => {
+                    inner.push_str(&"-".repeat(dashes as usize));
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Minus => {
+                    inner.push('-');
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Comma => {
+                    inner.push(',');
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Arrow => {
+                    inner.push_str("->");
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Plus => {
+                    inner.push('+');
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Slash => {
+                    inner.push('/');
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                Token::Colon => {
+                    inner.push(':');
+                    self.advance();
+                    last_end = span.offset + span.len;
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "token inesperado {} dentro de '[...]' en modificador '~{}:'",
+                        other.kind_name(),
+                        key
+                    )));
+                }
+            }
+        }
+        Ok(format!("[{}]", inner.trim()))
+    }
+
+    fn apply_modifiers_to_section(
+        section: &mut KokoUiSection,
+        mods: &[UiModifier],
+        push_to_section: bool,
+    ) {
+        for m in mods {
+            if let Some(vibe) = resolve_vibe_tokens(&m.key) {
+                section.vibe = Some(vibe);
+            } else if let (true, Some(n)) = (m.key.eq_ignore_ascii_case("aire"), m.numeric_value) {
+                let u = u8::try_from(n.clamp(0, 255)).unwrap_or(u8::MAX);
+                section.air_scale = Some(AirScale::Explicit(u));
+            } else if let (true, Some(align)) = (
+                m.key.eq_ignore_ascii_case("alinear"),
+                m.value.as_deref().and_then(parse_ui_align),
+            ) {
+                section.align = Some(align);
+            } else if let (true, Some(scale)) = (
+                m.key.eq_ignore_ascii_case("tipo"),
+                m.value.as_deref().and_then(parse_ui_typography_scale),
+            ) {
+                section.typography_scale = Some(scale);
+            } else if let (true, Some(grid)) = (
+                m.key.eq_ignore_ascii_case("grid"),
+                m.value.as_deref().and_then(parse_ui_grid_spec),
+            ) {
+                section.grid = Some(grid);
+            } else if m.key.eq_ignore_ascii_case("foco") {
+                section.focus = Some(m.value.clone().unwrap_or_else(|| "activo".to_string()));
+            } else if m.key.eq_ignore_ascii_case("activo") {
+                let is_active = m.value.as_deref().and_then(parse_ui_bool).unwrap_or(true);
+                section.active = Some(is_active);
+            }
+            if push_to_section {
+                section.modifiers.push(m.clone());
+            }
+        }
+    }
+
     // ---- Helpers de navegación ----
 
     fn peek_token(&self) -> &Token {
@@ -1325,6 +3442,11 @@ fn is_v2_kind(kind: &StatementKind) -> bool {
         StatementKind::HeaderField { .. }
             | StatementKind::Firma(_)
             | StatementKind::Manifiesto(_)
+            | StatementKind::Index(_)
+            | StatementKind::Historial(_)
+            | StatementKind::Seed(_)
+            | StatementKind::Telemetria(_)
+            | StatementKind::Recursos(_)
             | StatementKind::Composicion(_)
             | StatementKind::Modulos(_)
             | StatementKind::Invariant(_)
@@ -1339,6 +3461,7 @@ fn is_v2_kind(kind: &StatementKind) -> bool {
             | StatementKind::Harmonics(_)
             | StatementKind::Residue(_)
             | StatementKind::Weights(_)
+            | StatementKind::UiSection(_)
     )
 }
 
@@ -1644,5 +3767,387 @@ REFERENCIA: Archivo["tokens_base.koko"];
         } else {
             panic!("se esperaba Referencia sin Importar");
         }
+    }
+
+    #[test]
+    fn test_ui_phase_a_wind_rose_air_and_toolbar() {
+        use crate::kscript::ui_ast::{AirScale, UiContentItem, UiGlyphOrientation, WindRoseSlot};
+
+        // 1. Ui:General con Rosa de los Vientos y modificadores
+        let general = parse_ok("Ui:General\n🗺️[^] [^S] [<|T] [□] [|>] [v] ~aire:12 ~curva:8");
+        assert_eq!(general.version, FileVersion::KokoV20);
+        if let StatementKind::UiSection(sec) = &general.statements[0].node {
+            assert_eq!(sec.name, "General");
+            assert_eq!(
+                sec.wind_rose.declared_slots,
+                vec![
+                    WindRoseSlot::North,
+                    WindRoseSlot::NorthSub,
+                    WindRoseSlot::WestTotal,
+                    WindRoseSlot::Center,
+                    WindRoseSlot::East,
+                    WindRoseSlot::South,
+                ]
+            );
+            assert!(sec.wind_rose.west.is_none());
+            assert_eq!(sec.air_scale, Some(AirScale::Explicit(12)));
+            assert_eq!(sec.modifiers.len(), 2);
+            assert_eq!(sec.modifiers[1].key, "curva");
+            assert_eq!(sec.modifiers[1].numeric_value, Some(8));
+        } else {
+            panic!("se esperaba UiSection");
+        }
+
+        // 2. Ui:Header con aire por guiones (-, --)
+        let header = parse_ok(
+            "Ui:Header\n[^]: -Back to start--Nombre de app--Remix-Share-Publish-Bug-Ajustes-",
+        );
+        if let StatementKind::UiSection(sec) = &header.statements[0].node {
+            let north = sec.wind_rose.north.as_ref().expect("debe tener slot north");
+            assert_eq!(
+                north.labels(),
+                vec![
+                    "Back to start",
+                    "Nombre de app",
+                    "Remix",
+                    "Share",
+                    "Publish",
+                    "Bug",
+                    "Ajustes",
+                ]
+            );
+            assert_eq!(north.air_dashes(), vec![1, 2, 2, 1, 1, 1, 1, 1]);
+            assert_eq!(
+                north.items[2],
+                UiContentItem::Air {
+                    scale: AirScale::Two,
+                    dashes: 2,
+                }
+            );
+        } else {
+            panic!("se esperaba UiSection Header");
+        }
+
+        // 3. Ui:BarraHerramientas con •|2: y widgets
+        let toolbar = parse_ok(
+            "Ui:BarraHerramientas\n•|2: Mover(Mesas) | Selección(Lazo, Varita) | Pincel(Lápiz, Aerógrafo) | Borrador ~hover:iluminar",
+        );
+        if let StatementKind::UiSection(sec) = &toolbar.statements[0].node {
+            assert_eq!(sec.name, "BarraHerramientas");
+            assert_eq!(sec.glyph_layouts.len(), 1);
+            let gl = &sec.glyph_layouts[0];
+            assert_eq!(gl.orientation, UiGlyphOrientation::Vertical);
+            assert_eq!(gl.columns, Some(2));
+            assert_eq!(gl.items.len(), 4);
+            assert_eq!(gl.modifiers.len(), 1);
+            assert_eq!(gl.modifiers[0].key, "hover");
+            assert_eq!(gl.modifiers[0].value.as_deref(), Some("iluminar"));
+        } else {
+            panic!("se esperaba UiSection BarraHerramientas");
+        }
+    }
+
+    #[test]
+    fn test_ui_phase_b_vibes_and_critical_modifiers() {
+        use crate::kscript::ui_tokens::{UiAlign, UiGridSpec, UiTypographyScale};
+
+        let src = r#"
+RIMA: AyniPhaseB
+Ui:VibeAmatista
+~Amatista ~alinear:centro ~tipo:h1 ~grid:[3x3] ~foco:activo ~activo:true
+
+Ui:VibeCosmica
+~Cósmica ~alinear:space-between ~tipo:display ~grid:auto-fit
+
+Ui:VibeBosque
+~Bosque ~alinear:izquierda ~tipo:cuerpo ~activo:false
+
+Ui:VibeFenix
+~Fénix ~alinear:space-around ~tipo:caption
+"#;
+        let rima = parse_ok(src);
+        assert_eq!(rima.statements.len(), 4);
+
+        if let StatementKind::UiSection(s0) = &rima.statements[0].node {
+            let vibe = s0.vibe.as_ref().expect("debe resolver ~Amatista");
+            assert_eq!(vibe.bg, "#1d1d1b");
+            assert_eq!(vibe.primary, "#af9aca");
+            assert_eq!(vibe.accent, "#e94e5a");
+            assert_eq!(vibe.text, "#e3e0d2");
+            assert_eq!(vibe.radius, 8);
+            assert_eq!(vibe.blur, 12);
+            assert_eq!(vibe.typography, "Inter");
+            assert_eq!(s0.align, Some(UiAlign::Centro));
+            assert_eq!(s0.typography_scale, Some(UiTypographyScale::H1));
+            assert_eq!(
+                s0.grid,
+                Some(UiGridSpec::Matrix {
+                    columns: 3,
+                    rows: 3
+                })
+            );
+            assert_eq!(s0.focus.as_deref(), Some("activo"));
+            assert_eq!(s0.active, Some(true));
+        } else {
+            panic!("se esperaba UiSection VibeAmatista");
+        }
+
+        if let StatementKind::UiSection(s1) = &rima.statements[1].node {
+            let vibe = s1.vibe.as_ref().expect("debe resolver ~Cósmica");
+            assert_eq!(vibe.bg, "#0a0a0f");
+            assert_eq!(vibe.primary, "#b8b8d4");
+            assert_eq!(s1.align, Some(UiAlign::SpaceBetween));
+            assert_eq!(s1.typography_scale, Some(UiTypographyScale::Display));
+            assert_eq!(s1.grid, Some(UiGridSpec::AutoFit));
+        } else {
+            panic!("se esperaba UiSection VibeCosmica");
+        }
+
+        if let StatementKind::UiSection(s2) = &rima.statements[2].node {
+            let vibe = s2.vibe.as_ref().expect("debe resolver ~Bosque");
+            assert_eq!(vibe.bg, "#1a2e1a");
+            assert_eq!(vibe.typography, "IBM Plex Mono");
+            assert_eq!(s2.align, Some(UiAlign::Izquierda));
+            assert_eq!(s2.typography_scale, Some(UiTypographyScale::Cuerpo));
+            assert_eq!(s2.active, Some(false));
+        } else {
+            panic!("se esperaba UiSection VibeBosque");
+        }
+
+        if let StatementKind::UiSection(s3) = &rima.statements[3].node {
+            let vibe = s3.vibe.as_ref().expect("debe resolver ~Fénix");
+            assert_eq!(vibe.bg, "#2e1a1a");
+            assert_eq!(vibe.primary, "#f59e0b");
+            assert_eq!(vibe.text, "#fef3c7");
+            assert_eq!(vibe.typography, "Playfair Display");
+            assert_eq!(s3.align, Some(UiAlign::SpaceAround));
+            assert_eq!(s3.typography_scale, Some(UiTypographyScale::Caption));
+        } else {
+            panic!("se esperaba UiSection VibeFenix");
+        }
+    }
+
+    #[test]
+    fn test_parse_recursos_block_and_units() {
+        let src = r#"
+RIMA: RecursosParserTest
+RECURSOS: Memoria_Max["128MB"] | GPU_Max["64MB"] | CPU_Max["50%"];
+"#;
+        let rima = parse_ok(src);
+        assert_eq!(rima.version, FileVersion::KokoV20);
+        assert_eq!(rima.statements.len(), 1);
+        if let StatementKind::Recursos(rec) = &rima.statements[0].node {
+            assert_eq!(rec.memoria_max.as_deref(), Some("128MB"));
+            assert_eq!(rec.gpu_max.as_deref(), Some("64MB"));
+            assert_eq!(rec.cpu_max.as_deref(), Some("50%"));
+        } else {
+            panic!("se esperaba StatementKind::Recursos");
+        }
+
+        assert_eq!(parse_memory_budget_bytes("512KB"), Some(512 * 1024));
+        assert_eq!(parse_memory_budget_bytes("128MB"), Some(128 * 1024 * 1024));
+        assert_eq!(parse_cpu_percent("50%"), Some(50.0));
+        assert_eq!(format_bytes_human(512 * 1024), "512KB");
+
+        let bad_unit = "RIMA: BadMem\nRECURSOS: Memoria_Max[\"128\"]\n";
+        assert!(Parser::parse(bad_unit).is_err());
+    }
+
+    #[test]
+    fn test_parse_indice_and_historial_without_decoding_modules() {
+        let src = r#"
+RIMA: IndiceParserTest
+MANIFIESTO: Tipo["modulos"];
+INDICE:
+    modulo[Fondo] = blake3:00abcd1234 | size:2KB | deps:[];
+    modulo[Escena] = "blake3:deadbeef" | size:4KB | deps:[Fondo, Luz];
+HISTORIAL: Seeds["seed_alpha", "seed_beta"];
+MODULOS:
+    MODULO: Nombre["Fondo"] | Tipo["image"] | Lazy[false] | Sandbox[false] | Z[0] | Recurso["raw:not_base64_payload!"];
+"#;
+        let rima = parse_ok(src);
+        assert_eq!(rima.version, FileVersion::KokoV20);
+
+        let idx = rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::Index(i) => Some(i),
+                _ => None,
+            })
+            .expect("debe parsear StatementKind::Index");
+        assert_eq!(idx.modules.len(), 2);
+        assert_eq!(idx.modules[0].name, "Fondo");
+        assert_eq!(idx.modules[0].hash, "blake3:00abcd1234");
+        assert_eq!(idx.modules[0].size_bytes, 2 * 1024);
+        assert!(idx.modules[0].deps.is_empty());
+        assert_eq!(idx.modules[1].name, "Escena");
+        assert_eq!(idx.modules[1].hash, "blake3:deadbeef");
+        assert_eq!(idx.modules[1].size_bytes, 4 * 1024);
+        assert_eq!(idx.modules[1].deps, vec!["Fondo", "Luz"]);
+
+        let hist = rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::Historial(h) => Some(h),
+                _ => None,
+            })
+            .expect("debe parsear StatementKind::Historial");
+        assert_eq!(hist.seeds, vec!["seed_alpha", "seed_beta"]);
+
+        let mods = rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::Modulos(ms) => Some(ms),
+                _ => None,
+            })
+            .expect("debe parsear StatementKind::Modulos");
+        assert_eq!(mods.len(), 1);
+        assert_eq!(
+            mods[0].hash.as_deref(),
+            Some(compute_module_hash("raw:not_base64_payload!").as_str())
+        );
+    }
+
+    #[test]
+    fn test_parse_modulo_capabilities_inline_and_multiline() {
+        let src = r#"
+RIMA: CapabilitiesParserTest
+MODULOS:
+    MODULO: panel_dibujo
+      CAPACIDADES: [canvas_compartido:write, paleta:read]
+      PUEDE_LLAMAR: [canvas_compartido.pintar_pixel, paleta.leer]
+      NO_PUEDE_LLAMAR: [red.fetch];
+    MODULO: Nombre["lector"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[1] | Recurso["ok"] | CAPACIDADES: [datos:read] | PUEDE_LLAMAR: [datos.ver];
+LLAMAR: panel_dibujo -> canvas_compartido.pintar_pixel | Capacidad[canvas_compartido:write];
+"#;
+        let rima = parse_ok(src);
+        let mods = rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::Modulos(ms) => Some(ms),
+                _ => None,
+            })
+            .expect("debe parsear StatementKind::Modulos");
+        assert_eq!(mods.len(), 2);
+        assert_eq!(mods[0].nombre, "panel_dibujo");
+        assert!(mods[0].restringido);
+        assert_eq!(
+            mods[0].capacidades,
+            vec!["canvas_compartido:write", "paleta:read"]
+        );
+        assert_eq!(
+            mods[0].puede_llamar,
+            vec!["canvas_compartido.pintar_pixel", "paleta.leer"]
+        );
+        assert_eq!(mods[0].no_puede_llamar, vec!["red.fetch"]);
+
+        assert_eq!(mods[1].nombre, "lector");
+        assert!(mods[1].restringido);
+        assert_eq!(mods[1].capacidades, vec!["datos:read"]);
+        assert_eq!(mods[1].puede_llamar, vec!["datos.ver"]);
+
+        let call = rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::ModuleCall(c) => Some(c),
+                _ => None,
+            })
+            .expect("debe parsear StatementKind::ModuleCall");
+        assert_eq!(call.module, "panel_dibujo");
+        assert_eq!(call.action, "canvas_compartido.pintar_pixel");
+        assert_eq!(
+            call.required_capability.as_deref(),
+            Some("canvas_compartido:write")
+        );
+    }
+
+    #[test]
+    fn test_parse_seeds_and_historial_entries() {
+        let src = include_str!("../../../examples/seeds_test.koko");
+        let rima = parse_ok(src);
+        let hist = rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::Historial(h) => Some(h),
+                _ => None,
+            })
+            .expect("debe parsear HISTORIAL con SEEDs anidados");
+
+        assert_eq!(hist.seeds, vec!["seed_01_fix_hud", "seed_02_malla_lod"]);
+        assert_eq!(hist.seed_entries.len(), 2);
+        assert_eq!(hist.seed_entries[0].changes.len(), 1);
+        assert_eq!(hist.seed_entries[0].changes[0].module, "HUD_Panel");
+        assert!(hist.seed_entries[0].firma.is_some());
+        assert_eq!(hist.seed_entries[1].changes[0].module, "Malla_Cubo");
+
+        let standalone = r#"
+RIMA: StandaloneSeed
+SEED:
+    Id["seed_solo"] |
+    Target["blake3:0000000000000000000000000000000000000000000000000000000000000000"] |
+    Before_Root["blake3:0000000000000000000000000000000000000000000000000000000000000000"] |
+    After_Root["blake3:1111111111111111111111111111111111111111111111111111111111111111"] |
+    Cambio: Modulo["HUD"] | Hash_Old["blake3:aa"] | Hash_New["blake3:bb"] | Patch["ui:v2"] |
+    Changelog["Standalone patch"];
+"#;
+        let standalone_rima = parse_ok(standalone);
+        let seed_stmt = standalone_rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::Seed(seed) => Some(seed),
+                _ => None,
+            })
+            .expect("debe parsear StatementKind::Seed standalone");
+        assert_eq!(seed_stmt.id.as_deref(), Some("seed_solo"));
+        assert_eq!(seed_stmt.changes.len(), 1);
+        assert_eq!(seed_stmt.changes[0].patch, "ui:v2");
+    }
+
+    #[test]
+    fn test_parse_telemetria_block_and_whitelist() {
+        let src = include_str!("../../../examples/telemetria_test.koko");
+        let rima = parse_ok(src);
+        let tel = rima
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                StatementKind::Telemetria(t) => Some(t),
+                _ => None,
+            })
+            .expect("debe parsear StatementKind::Telemetria");
+
+        assert!(tel.proposito.contains("telemetria vehicular F1"));
+        assert_eq!(tel.destinos.len(), 2);
+        assert_eq!(
+            tel.destinos[0].url,
+            "https://telemetry.f1-pitwall.org/v2/ingest"
+        );
+        assert_eq!(tel.destinos[0].protocolo, "HTTPS");
+        assert!(tel.destinos[0].firma.is_some());
+        assert_eq!(tel.destinos[1].protocolo, "WSS");
+
+        assert_eq!(tel.datos_permitidos.len(), 3);
+        assert_eq!(tel.datos_permitidos[0].nombre, "velocidad");
+        assert_eq!(tel.datos_permitidos[0].rango.as_deref(), Some("0..380"));
+        assert_eq!(
+            tel.datos_prohibidos,
+            vec!["gps_casa", "audio_cabina", "id_usuario"]
+        );
+        assert_eq!(tel.frecuencia, "10Hz");
+        assert_eq!(tel.retencion, "90 días");
+        assert_eq!(tel.consentimiento, "Revocable");
+        // 3 datos permitidos x 2 destinos = 6 entradas en whitelist
+        assert_eq!(tel.whitelist.len(), 6);
+        assert!(tel
+            .whitelist
+            .iter()
+            .all(|w| !tel.datos_prohibidos.contains(&w.dato)));
     }
 }

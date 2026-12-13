@@ -11,7 +11,117 @@
 //   resonancia, residuo).
 // - Cada nodo puede llevar `Span` para mensajes de error precisos.
 
+import { Blake3 } from '../koko/crypto';
+import type { KokoUiSection } from './uiAst';
+
 export type Vector8 = [number, number, number, number, number, number, number, number];
+
+export function computeModuleHash(recurso: string): string {
+  const bytes = new TextEncoder().encode(recurso);
+  return `blake3:${Blake3.hex(bytes)}`;
+}
+
+export function normalizeBlake3Hash(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.startsWith('blake3:') ? trimmed.slice(7) : trimmed;
+}
+
+export function normalizeBlake3Prefixed(raw: string): string {
+  const norm = normalizeBlake3Hash(raw);
+  return norm ? `blake3:${norm}` : '';
+}
+
+export function computeIndiceRoot(indice: IndexBlock): string {
+  const sorted = [...indice.modules].sort((a, b) => a.name.localeCompare(b.name));
+  const canonical = sorted
+    .map(
+      (entry) =>
+        `${entry.name}=${normalizeBlake3Hash(entry.hash)}|deps:[${(entry.deps ?? []).join(',')}]`
+    )
+    .join('\n');
+  const bytes = new TextEncoder().encode(canonical);
+  return `blake3:${Blake3.hex(bytes)}`;
+}
+
+export function parseMemoryBudgetBytes(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+  const suffixes: Array<[string, number]> = [
+    ['TIB', 1024 ** 4],
+    ['TB', 1024 ** 4],
+    ['GIB', 1024 ** 3],
+    ['GB', 1024 ** 3],
+    ['MIB', 1024 ** 2],
+    ['MB', 1024 ** 2],
+    ['KIB', 1024],
+    ['KB', 1024],
+    ['B', 1],
+  ];
+  for (const [suffix, mult] of suffixes) {
+    if (upper.endsWith(suffix)) {
+      const numStr = upper.slice(0, upper.length - suffix.length).trim();
+      if (!numStr) return null;
+      const val = Number.parseFloat(numStr);
+      if (!Number.isFinite(val) || val < 0) return null;
+      return Math.round(val * mult);
+    }
+  }
+  return null;
+}
+
+export function parseCpuPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const numStr = (trimmed.endsWith('%') ? trimmed.slice(0, -1) : trimmed).trim();
+  if (!numStr) return null;
+  const val = Number.parseFloat(numStr);
+  if (!Number.isFinite(val) || val < 0 || val > 100) return null;
+  return val;
+}
+
+export function canonicalSeedPayload(seed: Seed): string {
+  const lines: string[] = [
+    'SEED_V1',
+    `id:${seed.id ?? ''}`,
+    `target:${normalizeBlake3Prefixed(seed.target)}`,
+    `before_root:${normalizeBlake3Prefixed(seed.before_root)}`,
+    `after_root:${normalizeBlake3Prefixed(seed.after_root)}`,
+    `changelog:${seed.changelog}`,
+    `changes:${seed.changes.length}`,
+  ];
+  for (const c of seed.changes) {
+    lines.push(
+      `change:${c.module}|${normalizeBlake3Prefixed(c.hash_old)}|${normalizeBlake3Prefixed(c.hash_new)}|${c.patch}`
+    );
+  }
+  return lines.join('\n');
+}
+
+export function formatBytesHuman(bytes: number): string {
+  const TB = 1024 ** 4;
+  const GB = 1024 ** 3;
+  const MB = 1024 ** 2;
+  const KB = 1024;
+  if (bytes === 0) return '0B';
+  for (const [unit, label] of [
+    [TB, 'TB'],
+    [GB, 'GB'],
+    [MB, 'MB'],
+    [KB, 'KB'],
+  ] as const) {
+    if (bytes >= unit) {
+      if (bytes % unit === 0) {
+        return `${bytes / unit}${label}`;
+      }
+      const val = bytes / unit;
+      const formatted = val.toFixed(1);
+      const trimmed = formatted.replace(/\.0$/, '');
+      return `${trimmed}${label}`;
+    }
+  }
+  return `${bytes}B`;
+}
 
 /// Posición en el archivo fuente para mensajes de error.
 export interface Span {
@@ -601,8 +711,132 @@ export interface ModuloItem {
   z: number;
   recurso: string;
   modo?: string;
+  hash?: string;
+  capacidades: string[];
+  puede_llamar: string[];
+  no_puede_llamar: string[];
+  restringido: boolean;
   activo?: boolean;
-  estado?: 'activo' | 'dormido_lazy';
+  estado?: 'activo' | 'dormido_lazy' | 'failed';
+  executionTarget?: 'worker' | 'main';
+  workerId?: string;
+  durationMs?: number;
+  error?: string;
+  error_sandbox?: string;
+}
+
+export interface ModuleEntry {
+  name: string;
+  hash: string;
+  size_bytes: number;
+  deps: string[];
+  capacidades: string[];
+  puede_llamar: string[];
+  no_puede_llamar: string[];
+}
+
+export interface IndexBlock {
+  modules: ModuleEntry[];
+}
+
+export interface SeedChange {
+  module: string;
+  hash_old: string;
+  hash_new: string;
+  patch: string;
+}
+
+export interface Seed {
+  id?: string;
+  target: string;
+  before_root: string;
+  after_root: string;
+  changes: SeedChange[];
+  firma?: FirmaBlock;
+  changelog: string;
+}
+
+export interface HistorialBlock {
+  seeds: string[];
+  seedEntries?: Seed[];
+}
+
+export interface TelemetriaDestino {
+  url: string;
+  protocolo: string;
+  firma?: string;
+}
+
+export interface DatoPermitido {
+  nombre: string;
+  tipo: string;
+  rango?: string;
+}
+
+export interface TelemetriaWhitelistEntry {
+  dato: string;
+  destino: string;
+  protocolo: string;
+}
+
+export interface TelemetriaBlock {
+  proposito: string;
+  destinos: TelemetriaDestino[];
+  datos_permitidos: DatoPermitido[];
+  datos_prohibidos: string[];
+  frecuencia: string;
+  retencion: string;
+  consentimiento: string;
+  whitelist: TelemetriaWhitelistEntry[];
+}
+
+export interface TelemetriaLogEntry {
+  id: string;
+  timestamp: number;
+  modulo: string;
+  dato: string;
+  destino: string;
+  protocolo: string;
+  permitido: boolean;
+  motivo: string;
+}
+
+export function buildTelemetriaWhitelist(
+  destinos: TelemetriaDestino[],
+  datosPermitidos: DatoPermitido[],
+  datosProhibidos: string[]
+): TelemetriaWhitelistEntry[] {
+  const whitelist: TelemetriaWhitelistEntry[] = [];
+  for (const dato of datosPermitidos) {
+    const datoName = dato.nombre.trim();
+    if (!datoName) continue;
+    const isProhibited = datosProhibidos.some(
+      (p) => p.trim().toLowerCase() === datoName.toLowerCase()
+    );
+    if (isProhibited) continue;
+    for (const dest of destinos) {
+      const url = dest.url.trim();
+      if (!url) continue;
+      whitelist.push({
+        dato: datoName,
+        destino: url,
+        protocolo: dest.protocolo.trim(),
+      });
+    }
+  }
+  return whitelist;
+}
+
+export interface RecursosBlock {
+  memoriaMax?: string;
+  gpuMax?: string;
+  cpuMax?: string;
+}
+
+export interface ModuleCallExpr {
+  module: string;
+  action: string;
+  requiredCapability?: string;
 }
 
 /// Item topológico de la Capa 1: `Nombre[Hello World]`
@@ -695,8 +929,14 @@ export type StatementKind =
   | { kind: 'HeaderField'; key: string; value: Parametro }
   | { kind: 'Firma'; firma: FirmaBlock }
   | { kind: 'Manifiesto'; manifiesto: Manifiesto }
+  | { kind: 'Index'; index: IndexBlock }
+  | { kind: 'Historial'; historial: HistorialBlock }
+  | { kind: 'Seed'; seed: Seed }
+  | { kind: 'Telemetria'; telemetria: TelemetriaBlock }
+  | { kind: 'Recursos'; recursos: RecursosBlock }
   | { kind: 'Composicion'; capas: CapaItem[] }
   | { kind: 'Modulos'; modulos: ModuloItem[] }
+  | { kind: 'ModuleCall'; call: ModuleCallExpr }
   | { kind: 'Invariant'; invariant: InvariantExpr }
   | { kind: 'Frequencies'; frequencies: number[] }
 
@@ -718,7 +958,10 @@ export type StatementKind =
   | { kind: 'Residue'; params: NamedParam[] }
 
   // ---- Koko v2.0 — Pesos ----
-  | { kind: 'Weights'; weights: WeightsBlock };
+  | { kind: 'Weights'; weights: WeightsBlock }
+
+  // ---- Koko v3.0 — UI / Ayni ----
+  | { kind: 'UiSection'; section: KokoUiSection };
 
 /// Un statement con su span.
 export type Statement = Spanned<StatementKind>;

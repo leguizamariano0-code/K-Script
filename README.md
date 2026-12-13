@@ -1,8 +1,17 @@
 # K-Script (`.koko`)
 
+> *"La función se declara, la forma se hereda."*
+
+### Familia Kokomari
+- 🍃 **`.koko`**: Contenedores autónomos declarativos.
+- 🌿 **K-Script**: El lenguaje y compilador 8D determinista.
+- 🌱 **Ayni**: Sistema de diseño por intención y reciprocidad visual (`@k-script/ayni`).
+- 💧 **Kori AI**: Núcleo de computación neuromórfica y simulación biótica.
+- 😈 **Kokomari**: Motor evolutivo de enjambre y prueba de resiliencia del sistema.
+
 K-Script is a declarative language for building self-contained apps. An entire app is a single `.koko` text file that parses, evaluates under constitutional invariants, renders reactively, and round-trips bit-perfect through a formal compiler.
 
-- **Live Demo:** [Open Hello World `.koko` v2.0 Studio](https://k-script.vercel.app)
+- **Live Demo:** [Open K-Script Studio v3.0](https://k-script.vercel.app)
 - **Repository:** `https://github.com/leguizamariano0-code/k-script`
 
 ## The `.koko` file

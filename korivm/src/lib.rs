@@ -22,9 +22,15 @@ pub mod wasm;
 
 // Re-exports para uso cómodo: `use korivm::Parser;`
 pub use kscript::{
-    ast::Rima,
+    ast::{
+        DatoPermitido, Rima, Seed, SeedChange, TelemetriaBlock, TelemetriaDestino,
+        TelemetriaLogEntry, TelemetriaWhitelistEntry,
+    },
     dictionary::KScriptDictionary,
-    evaluator::{EvalError, EvaluationResult, Evaluator},
+    evaluator::{
+        aplicar_seed, aplicar_seed_with_public_key, verify_seed_signature, EvalError,
+        EvaluationResult, Evaluator, Koko, SeedError,
+    },
     lexer::{LexError, Lexer},
     parser::{ParseError, Parser},
 };

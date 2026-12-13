@@ -37,7 +37,8 @@ import {
   Undo2,
   Palette,
   FolderOpen,
-  Archive
+  Archive,
+  Radio
 } from 'lucide-react';
 import { simular_estado_sensorial } from '../lib/lyapunov';
 import {
@@ -69,6 +70,9 @@ import {
   rollback,
   registerDesignSystem,
   parseV2,
+  activateStudioTelemetrySession,
+  applyStudioTelemetryConsent,
+  deactivateStudioTelemetryGuard,
   type ExecutionContext,
 } from '../kscript/indexV2';
 import type {
@@ -79,10 +83,17 @@ import type {
   Manifiesto,
   Parametro,
   ReferenciaResult,
+  TelemetriaBlock,
+  TelemetriaLogEntry,
   Vector8,
 } from '../kscript/ast';
 import Koko3DViewport, { compute3D8DTelemetry } from './Koko3DViewport';
 import KokoModuleContainer from './KokoModuleContainer';
+import {
+  AyniTransparencyPanel,
+  TelemetryConsentModal,
+  type TelemetryConsentDecision,
+} from './ayni/AyniTransparencyPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
   consumePendingLaunchedFile,
@@ -476,6 +487,51 @@ RESONANCIA: Vector[0.4000, 0.1500, 0.5000, 0.2000, 0.9500, 0.1000, 0.5280, 0.080
 PESOS: Topologicos[0.40] | Causales[0.00] | Resonancia[0.60] | Interferencia[0.00];
 `;
 
+const TELEMETRIA_TEST_KOKO = `RIMA: F1_Telemetria_Declarativa
+
+VERSION: "2.0.0";
+AUTOR: "Kokomari Studio";
+
+MANIFIESTO: Tipo["modulos"] | Descripcion["Telemetria declarativa F1 con whitelist, rangos y enforcement en tiempo real"] | Icono["activity"] | Formato["koko"];
+
+TELEMETRIA:
+    PROPOSITO: "Monitoreo en pista de telemetria vehicular F1 en tiempo real"
+    DESTINOS:
+        destino: Url["https://telemetry.f1-pitwall.org/v2/ingest"] | Protocolo["HTTPS"] | Firma["blake3:9a4f8b2c10e7d63f8a12b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"]
+        destino: Url["wss://live.f1-pitwall.org/stream"] | Protocolo["WSS"]
+    DATOS_PERMITIDOS:
+        dato: Nombre["velocidad"] | Tipo["number"] | Rango["0..380"]
+        dato: Nombre["rpm"] | Tipo["number"] | Rango["0..15000"]
+        dato: Nombre["temp_frenos"] | Tipo["number"] | Rango["20..1100"]
+    DATOS_PROHIBIDOS: [gps_casa, audio_cabina, id_usuario]
+    FRECUENCIA: "10Hz"
+    RETENCION: "90 días"
+    CONSENTIMIENTO: "Revocable";
+
+INVARIANT: Etica >= 0.85;
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+
+MODULOS:
+    MODULO: Nombre["Sensor_Chasis"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[0] | Recurso["telemetry:sensor_chasis_v1"] | CAPACIDADES: [telemetria:velocidad, telemetria:write] | PUEDE_LLAMAR: [red.enviar];
+    MODULO: Nombre["HUD_PitWall"] | Tipo["app"] | Lazy[false] | Sandbox[false] | Z[1] | Recurso["ui:hud_pitwall_v1"] | CAPACIDADES: [ui:render] | PUEDE_LLAMAR: [panel.dibujar] | NO_PUEDE_LLAMAR: [red.enviar];
+
+LLAMAR: Sensor_Chasis -> red.enviar | Capacidad[telemetria:velocidad];
+
+TOPOLOGICOS: Nombre["F1 Telemetria Declarativa"] | Paleta["#af9aca"] | Acento["#e94e5a"] | Fondo["#e3e0d2"];
+RESONANCIA: Vector[0.4200, 0.2800, 0.5000, 0.2200, 0.9600, 0.4500, 0.5280, 0.0600];
+PESOS: Topologicos[0.35] | Causales[0.00] | Resonancia[0.65] | Interferencia[0.00];
+`;
+
+function computeTelemetryFingerprint(rimaName: string, t: TelemetriaBlock): string {
+  const sig = `${rimaName}|${t.proposito}|${t.destinos.map((d) => `${d.url}:${d.protocolo}`).join(',')}|${t.datos_permitidos.map((d) => `${d.nombre}:${d.rango ?? ''}`).join(',')}`;
+  let h = 2166136261;
+  for (let i = 0; i < sig.length; i++) {
+    h ^= sig.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `kori_telemetry_consent_v1:${rimaName}:${(h >>> 0).toString(16)}`;
+}
+
 function parametroToDisplayString(param: Parametro): string {
   switch (param.kind) {
     case 'String':
@@ -577,6 +633,15 @@ export default function KoriHelloWorldStudio() {
     initMs: null,
     evalMs: null,
   });
+  const [activeTelemetria, setActiveTelemetria] = useState<TelemetriaBlock | null>(null);
+  const [activeTelemetriaRima, setActiveTelemetriaRima] = useState<string>('Hello_World');
+  const [activeTelemetriaConsentMap, setActiveTelemetriaConsentMap] = useState<
+    Record<string, boolean>
+  >({});
+  const [consentModalOpen, setConsentModalOpen] = useState(false);
+  const [pendingConsentTelemetria, setPendingConsentTelemetria] =
+    useState<TelemetriaBlock | null>(null);
+  const [pendingConsentRima, setPendingConsentRima] = useState<string>('');
   const [lyapunovData, setLyapunovData] = useState<{
     estable: boolean;
     traza: number;
@@ -610,6 +675,98 @@ export default function KoriHelloWorldStudio() {
   const audioFreqBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const timeRef = useRef<number>(0);
+
+  const syncStudioTelemetry = useCallback(
+    (
+      rimaName: string,
+      telemetria: TelemetriaBlock | undefined,
+      initialLogs?: TelemetriaLogEntry[]
+    ) => {
+      setActiveTelemetriaRima(rimaName);
+      if (!telemetria) {
+        setActiveTelemetria(null);
+        setActiveTelemetriaConsentMap({});
+        setPendingConsentTelemetria(null);
+        setConsentModalOpen(false);
+        activateStudioTelemetrySession({
+          rimaName,
+          telemetria: undefined,
+          initialLogs,
+        });
+        return;
+      }
+
+      setActiveTelemetria(telemetria);
+      const storageKey = computeTelemetryFingerprint(rimaName, telemetria);
+      let savedDecision: TelemetryConsentDecision | null = null;
+      if (typeof window !== 'undefined' && window.localStorage) {
+        try {
+          const raw = window.localStorage.getItem(storageKey);
+          if (raw) {
+            const parsed = JSON.parse(raw) as TelemetryConsentDecision;
+            if (parsed && typeof parsed === 'object' && parsed.consentMap) {
+              savedDecision = parsed;
+            }
+          }
+        } catch {
+          savedDecision = null;
+        }
+      }
+
+      if (savedDecision) {
+        setActiveTelemetriaConsentMap(savedDecision.consentMap);
+        activateStudioTelemetrySession({
+          rimaName,
+          telemetria,
+          consentMap: savedDecision.consentMap,
+          revokedAll: Boolean(savedDecision.revokedAll),
+          initialLogs,
+        });
+        setPendingConsentTelemetria(null);
+        setConsentModalOpen(false);
+      } else {
+        const defaultFalse: Record<string, boolean> = {};
+        for (const d of telemetria.datos_permitidos) {
+          defaultFalse[d.nombre] = false;
+        }
+        setActiveTelemetriaConsentMap(defaultFalse);
+        activateStudioTelemetrySession({
+          rimaName,
+          telemetria,
+          consentMap: defaultFalse,
+          revokedAll: false,
+          initialLogs,
+        });
+        setPendingConsentTelemetria(telemetria);
+        setPendingConsentRima(rimaName);
+        setConsentModalOpen(true);
+      }
+    },
+    []
+  );
+
+  const handleTelemetryConsentDecision = useCallback(
+    (decision: TelemetryConsentDecision) => {
+      const targetTel = pendingConsentTelemetria ?? activeTelemetria;
+      const targetRima = pendingConsentRima || activeTelemetriaRima;
+      if (targetTel && typeof window !== 'undefined' && window.localStorage) {
+        try {
+          const storageKey = computeTelemetryFingerprint(targetRima, targetTel);
+          window.localStorage.setItem(storageKey, JSON.stringify(decision));
+        } catch {
+          // Ignorar errores de cuota de localStorage
+        }
+      }
+      setActiveTelemetriaConsentMap(decision.consentMap);
+      applyStudioTelemetryConsent({
+        consentMap: decision.consentMap,
+        revokedAll: decision.revokedAll,
+      });
+      setConsentModalOpen(false);
+      setPendingConsentTelemetria(null);
+    },
+    [pendingConsentTelemetria, activeTelemetria, pendingConsentRima, activeTelemetriaRima]
+  );
 
   const clearFirmaState = useCallback(() => {
     setRawSignedSource(null);
@@ -821,6 +978,12 @@ export default function KoriHelloWorldStudio() {
         setCompressionStats(null);
       }
 
+      syncStudioTelemetry(
+        result.rimaName,
+        result.evaluation.telemetria,
+        result.evaluation.historial_telemetria
+      );
+
       if (originLabel) {
         setOpenedFileBanner({ filename, origin: originLabel });
       }
@@ -831,7 +994,7 @@ export default function KoriHelloWorldStudio() {
       });
       setEngineReady(true);
     },
-    [clearFirmaState, stopAudioSource]
+    [clearFirmaState, stopAudioSource, syncStudioTelemetry]
   );
 
   // Cutover WASM + PWA File Handling API (launchQueue y parámetro ?file=)
@@ -925,6 +1088,11 @@ export default function KoriHelloWorldStudio() {
         const res = await evaluateKokoWasmWithMeta(initialSource);
         if (cancelled) return;
         setState8D(vectorToState8D(res.evaluation.finalState));
+        syncStudioTelemetry(
+          res.rimaName,
+          res.evaluation.telemetria,
+          res.evaluation.historial_telemetria
+        );
         setEngineKind(res.engine);
         setWasmMetrics({
           initMs: res.initDurationMs,
@@ -935,6 +1103,7 @@ export default function KoriHelloWorldStudio() {
         if (cancelled) return;
         const stats = getWasmEngineStats();
         console.warn('[KoriHelloWorldStudio] Error evaluando manifiesto inicial:', err);
+        syncStudioTelemetry('Hello_World', undefined, []);
         setEngineKind(stats.engine);
         setWasmMetrics({
           initMs: stats.initDurationMs,
@@ -947,8 +1116,9 @@ export default function KoriHelloWorldStudio() {
     return () => {
       cancelled = true;
       unsubscribe();
+      deactivateStudioTelemetryGuard();
     };
-  }, [applyKokoSource]);
+  }, [applyKokoSource, syncStudioTelemetry]);
 
   // Precargar HTMLImageElement cuando cambia residuo_renderizable (Capa 4)
   useEffect(() => {
@@ -2020,6 +2190,7 @@ export default function KoriHelloWorldStudio() {
     setInjectedResiduoLine(null);
     setOpenedFileBanner(null);
     setCompressionStats(null);
+    syncStudioTelemetry('Hello_World', undefined, []);
     setState8D(DEFAULT_STATE);
   };
 
@@ -2107,6 +2278,11 @@ export default function KoriHelloWorldStudio() {
       setInjectedResiduoLine(null);
       setImportError(null);
       setKokoCode(src);
+      syncStudioTelemetry(
+        result.rimaName,
+        result.evaluation.telemetria,
+        result.evaluation.historial_telemetria
+      );
       setEngineKind(result.engine);
       setWasmMetrics({
         initMs: result.initDurationMs,
@@ -2179,6 +2355,11 @@ export default function KoriHelloWorldStudio() {
       setInjectedResiduoLine(null);
       setImportError(null);
       setKokoCode(src);
+      syncStudioTelemetry(
+        result.rimaName,
+        result.evaluation.telemetria,
+        result.evaluation.historial_telemetria
+      );
       setEngineKind(result.engine);
       setWasmMetrics({
         initMs: result.initDurationMs,
@@ -2236,6 +2417,11 @@ export default function KoriHelloWorldStudio() {
       setCanRollback(Boolean(result.evaluation.canRollback ?? ctx.snapshots.length > 0));
       setDesignSystemSourceOverride(src);
       setKokoCode(src);
+      syncStudioTelemetry(
+        result.rimaName,
+        result.evaluation.telemetria,
+        result.evaluation.historial_telemetria
+      );
       setEngineKind(result.engine);
       setWasmMetrics({
         initMs: result.initDurationMs,
@@ -2245,6 +2431,20 @@ export default function KoriHelloWorldStudio() {
     } catch (err) {
       console.error('Error cargando Design System:', err);
       setImportError(err instanceof Error ? err.message : 'Error al cargar Design System');
+    }
+  };
+
+  const handleLoadTelemetriaExample = async () => {
+    try {
+      await applyKokoSource(
+        TELEMETRIA_TEST_KOKO,
+        'telemetria_test.koko',
+        'Telemetría Declarativa (Fase E.5)'
+      );
+      setKokoCode(TELEMETRIA_TEST_KOKO);
+    } catch (err) {
+      console.error('Error cargando telemetria_test.koko:', err);
+      setImportError(err instanceof Error ? err.message : 'Error al cargar telemetria_test.koko');
     }
   };
 
@@ -2465,6 +2665,17 @@ export default function KoriHelloWorldStudio() {
           >
             <Link2 className="w-4 h-4 text-[#af9aca]" />
             Design System
+          </button>
+
+          <button
+            type="button"
+            data-testid="load-telemetria-button"
+            onClick={handleLoadTelemetriaExample}
+            title="Cargar telemetria_test.koko (Telemetría Declarativa F1 + Panel de Transparencia Ayni)"
+            className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold bg-[#af9aca]/25 hover:bg-[#af9aca]/40 text-[#1D1D1B] border border-[#af9aca]/50 shadow-sm transition-all"
+          >
+            <Radio className="w-4 h-4 text-[#e94e5a]" />
+            Telemetría
           </button>
 
           <PWAInstallButton variant="studio" />
@@ -3405,6 +3616,45 @@ export default function KoriHelloWorldStudio() {
               )}
             </div>
           </div>
+
+          {/* Panel de Transparencia de Telemetría Declarativa (Fase E.5) */}
+          <AyniTransparencyPanel
+            onOpenConsentModal={
+              activeTelemetria
+                ? () => {
+                    setPendingConsentTelemetria(activeTelemetria);
+                    setPendingConsentRima(activeTelemetriaRima);
+                    setConsentModalOpen(true);
+                  }
+                : undefined
+            }
+            onRevokeAll={() => {
+              if (!activeTelemetria) return;
+              const revokedMap: Record<string, boolean> = {};
+              for (const d of activeTelemetria.datos_permitidos) {
+                revokedMap[d.nombre] = false;
+              }
+              setActiveTelemetriaConsentMap(revokedMap);
+              if (typeof window !== 'undefined' && window.localStorage) {
+                try {
+                  const storageKey = computeTelemetryFingerprint(
+                    activeTelemetriaRima,
+                    activeTelemetria
+                  );
+                  window.localStorage.setItem(
+                    storageKey,
+                    JSON.stringify({
+                      accepted: false,
+                      consentMap: revokedMap,
+                      revokedAll: true,
+                    } satisfies TelemetryConsentDecision)
+                  );
+                } catch {
+                  // Ignorar
+                }
+              }
+            }}
+          />
         </div>
 
         {/* Right Column: Dynamic AST Layout (si existe) o 8D Sliders & Lyapunov Status */}
@@ -3650,6 +3900,18 @@ export default function KoriHelloWorldStudio() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* Modal de Consentimiento Granular para Telemetría Declarativa (Primera Ejecución) */}
+      {(pendingConsentTelemetria ?? activeTelemetria) && (
+        <TelemetryConsentModal
+          open={consentModalOpen}
+          rimaName={pendingConsentRima || activeTelemetriaRima}
+          telemetria={(pendingConsentTelemetria ?? activeTelemetria)!}
+          initialConsentMap={activeTelemetriaConsentMap}
+          onDecision={handleTelemetryConsentDecision}
+          onClose={() => setConsentModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

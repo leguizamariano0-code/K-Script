@@ -1,6 +1,6 @@
-// Puente WebAssembly (Rust korivm) ↔ TypeScript para K-Script / .koko v2.0.
+// Puente WebAssembly (Rust korivm) ↔ TypeScript para K-Script / .koko v2.0 / v3.0.
 // Usa el motor Rust WASM como primario y cae automáticamente a TS (evaluatorV2)
-// si el módulo WASM falla al cargar o instanciar.
+// si el módulo WASM falla al cargar o instanciar, o si la característica requiere el motor v3.0 completo.
 
 import initWasm, {
   eval_koko,
@@ -21,23 +21,31 @@ function getEvalKokoWithPk(): EvalKokoWithPkFn | undefined {
 export function hasV3WasmSupport(): boolean {
   return typeof getEvalKokoWithPk() === 'function';
 }
+
 import {
   decodeBase64,
   encodeBase64,
   matchesMagicBytes,
   parseResiduoData,
   type CapaItem,
+  type HistorialBlock,
+  type IndexBlock,
   type ModuloItem,
   type ReferenciaResult,
   type FirmaBlock,
   type LayoutSection,
   type Manifiesto,
   type Parametro,
+  type RecursosBlock,
+  type TelemetriaBlock,
+  type TelemetriaLogEntry,
   type Vector8,
   type WeightsBlock,
 } from './ast';
+import type { KokoUiTree } from './uiAst';
 import {
   evaluate as evaluateV2,
+  evaluateAsync as evaluateV2Async,
   type CompressionStats,
   type EvaluateOptions,
   type EvaluationResult,
@@ -76,12 +84,20 @@ interface RawWasmSuccess {
   topology: Record<string, unknown>;
   weights: WeightsBlock | null;
   layout?: LayoutSection[];
+  uiTree?: KokoUiTree | null;
   manifiesto?: {
     tipo?: string | null;
     descripcion?: string | null;
     icono?: string | null;
     formato?: string | null;
     codificacion?: string | null;
+  } | null;
+  indice?: IndexBlock | null;
+  historial?: HistorialBlock | null;
+  recursos_declarados?: {
+    memoriaMax?: string | null;
+    gpuMax?: string | null;
+    cpuMax?: string | null;
   } | null;
   firma?: {
     algoritmo: string;
@@ -92,6 +108,8 @@ interface RawWasmSuccess {
   firmaVerificada?: boolean;
   composicion?: CapaItem[] | null;
   modulos?: ModuloItem[] | null;
+  telemetria?: TelemetriaBlock | null;
+  historial_telemetria?: Array<Omit<TelemetriaLogEntry, 'id' | 'timestamp'>> | null;
   referencia?: ReferenciaResult | null;
   referencias?: ReferenciaResult[] | null;
   snapshotCount?: number;
@@ -119,6 +137,11 @@ let wasmVersion: string | null = null;
 let initDurationMs: number | null = null;
 let lastEvalDurationMs: number | null = null;
 let lastError: string | null = null;
+let compiledWasmModule: WebAssembly.Module | null = null;
+
+export function getCompiledWasmModule(): WebAssembly.Module | null {
+  return compiledWasmModule;
+}
 
 function nowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -209,6 +232,20 @@ function mapWasmResponseToEvaluationResult(raw: RawWasmSuccess): EvaluationResul
       }
     : undefined;
 
+  const recursosDeclarados: RecursosBlock | undefined = raw.recursos_declarados
+    ? {
+        ...(raw.recursos_declarados.memoriaMax != null
+          ? { memoriaMax: raw.recursos_declarados.memoriaMax }
+          : {}),
+        ...(raw.recursos_declarados.gpuMax != null
+          ? { gpuMax: raw.recursos_declarados.gpuMax }
+          : {}),
+        ...(raw.recursos_declarados.cpuMax != null
+          ? { cpuMax: raw.recursos_declarados.cpuMax }
+          : {}),
+      }
+    : undefined;
+
   return {
     finalState: normalizeVector8(raw.finalState),
     poincareNorm: Number(raw.poincareNorm),
@@ -216,13 +253,30 @@ function mapWasmResponseToEvaluationResult(raw: RawWasmSuccess): EvaluationResul
     topology,
     weights: raw.weights ?? undefined,
     layout: Array.isArray(raw.layout) ? raw.layout : [],
+    ...(raw.uiTree ? { uiTree: raw.uiTree } : {}),
     ...(manifiesto ? { manifiesto } : {}),
+    indice: raw.indice ?? { modules: [] },
+    ...(raw.historial ? { historial: raw.historial } : {}),
+    ...(recursosDeclarados ? { recursos_declarados: recursosDeclarados } : {}),
     ...(firma ? { firma } : {}),
     firmaVerificada: Boolean(raw.firmaVerificada),
     ...(Array.isArray(raw.composicion)
       ? { composicion: raw.composicion, capas: raw.composicion }
       : {}),
     ...(Array.isArray(raw.modulos) ? { modulos: raw.modulos } : {}),
+    ...(raw.telemetria ? { telemetria: raw.telemetria } : {}),
+    historial_telemetria: Array.isArray(raw.historial_telemetria)
+      ? raw.historial_telemetria.map((e, idx) => ({
+          id: `wasm_tel_${idx}`,
+          timestamp: Date.now(),
+          modulo: e.modulo,
+          dato: e.dato,
+          destino: e.destino,
+          protocolo: e.protocolo,
+          permitido: Boolean(e.permitido),
+          motivo: e.motivo,
+        }))
+      : [],
     ...(raw.referencia ? { referencia: raw.referencia } : {}),
     ...(Array.isArray(raw.referencias) ? { referencias: raw.referencias } : {}),
     ...(raw.snapshotCount !== undefined ? { snapshotCount: raw.snapshotCount } : {}),
@@ -248,8 +302,42 @@ export async function initWasmEngine(moduleOrPath?: InitInput): Promise<boolean>
   const runInit = async (): Promise<boolean> => {
     const t0 = nowMs();
     try {
+      let resolvedInput: InitInput | undefined = moduleOrPath;
+      if (moduleOrPath instanceof WebAssembly.Module) {
+        compiledWasmModule = moduleOrPath;
+      } else if (
+        moduleOrPath instanceof ArrayBuffer ||
+        ArrayBuffer.isView(moduleOrPath)
+      ) {
+        compiledWasmModule = await WebAssembly.compile(moduleOrPath as BufferSource);
+        resolvedInput = compiledWasmModule;
+      } else if (
+        compiledWasmModule === null &&
+        typeof window !== 'undefined' &&
+        typeof fetch === 'function'
+      ) {
+        const targetUrl =
+          moduleOrPath === undefined
+            ? new URL('./wasm/korivm_bg.wasm', import.meta.url)
+            : typeof moduleOrPath === 'string' || moduleOrPath instanceof URL
+              ? moduleOrPath
+              : null;
+        if (targetUrl) {
+          try {
+            const resp = await fetch(targetUrl);
+            if (resp.ok) {
+              const bytes = await resp.arrayBuffer();
+              compiledWasmModule = await WebAssembly.compile(bytes);
+              resolvedInput = compiledWasmModule;
+            }
+          } catch {
+            // Dejar que initWasm maneje la carga estándar si fetch falla
+          }
+        }
+      }
+
       await initWasm(
-        moduleOrPath !== undefined ? { module_or_path: moduleOrPath } : undefined
+        resolvedInput !== undefined ? { module_or_path: resolvedInput } : undefined
       );
       wasmVersion = korivm_version();
       initDurationMs = Number((nowMs() - t0).toFixed(3));
@@ -298,14 +386,27 @@ export async function evaluateKokoWasmWithMeta(
   const expectedPublicKey =
     pkOrOptions instanceof Uint8Array ? pkOrOptions : pkOrOptions?.expectedPublicKey;
   const hasV3 = hasV3WasmSupport();
-  const usesComposablesOrRefs =
+  const hasRuntimeCapabilities =
+    pkOrOptions !== undefined &&
+    !(pkOrOptions instanceof Uint8Array) &&
+    pkOrOptions.runtimeCapabilities !== undefined;
+  const usesComposablesOrV3 =
+    hasRuntimeCapabilities ||
     source.includes('COMPOSICION') ||
     source.includes('MODULO') ||
     source.includes('MODULOS') ||
     source.includes('CAPA:') ||
     source.includes('REFERENCIA') ||
     source.includes('SNAPSHOT') ||
-    /\bCodificaci[oó]n\s*\[/i.test(source);
+    /\bRECURSOS\s*:/i.test(source) ||
+    /\bINDICE\s*:/i.test(source) ||
+    /\bHISTORIAL\s*:/i.test(source) ||
+    /\bSEED\s*:/i.test(source) ||
+    /\b(?:CAPACIDADES|PUEDE_LLAMAR|NO_PUEDE_LLAMAR|LLAMAR)\s*:/i.test(source) ||
+    /\bTELEMETR[IÍ]A\s*:/i.test(source) ||
+    /\bCodificaci[oó]n\s*\[/i.test(source) ||
+    /\bUi\s*:/i.test(source) ||
+    /\[(?:\^|\^S|<\||<\|T|□|\|>|v)\]/.test(source);
   const usesV3Directives =
     source.includes('MANIFIESTO') ||
     source.includes('FIRMA') ||
@@ -313,7 +414,7 @@ export async function evaluateKokoWasmWithMeta(
     /Tipo\s*\[\s*"(?:audio|3d|composicion|modulos|design-system|app)"/i.test(source) ||
     /\b(?:Audio|Modelo)\s*\[/i.test(source);
 
-  if (usesComposablesOrRefs || (!hasV3 && usesV3Directives)) {
+  if (usesComposablesOrV3 || (!hasV3 && usesV3Directives)) {
     return evaluateWithTsFallback(source, pkOrOptions);
   }
 
@@ -373,13 +474,28 @@ export async function evaluateKokoWasmWithMeta(
   return evaluateWithTsFallback(source, pkOrOptions);
 }
 
-function evaluateWithTsFallback(
+async function evaluateWithTsFallback(
   source: string,
   pkOrOptions?: Uint8Array | EvaluateOptions
-): WasmEvaluationMeta {
+): Promise<WasmEvaluationMeta> {
   const t0 = nowMs();
   const rima = parseV2(source);
-  const evaluation = evaluateV2(rima, pkOrOptions);
+  const hasModules = rima.statements.some((s) => s.node.kind === 'Modulos');
+  let evaluation: EvaluationResult;
+  if (hasModules) {
+    const baseOpts: EvaluateOptions =
+      pkOrOptions instanceof Uint8Array
+        ? { expectedPublicKey: pkOrOptions }
+        : { ...(pkOrOptions ?? {}) };
+    const evalOpts: EvaluateOptions = {
+      ...baseOpts,
+      wasmModule:
+        baseOpts.wasmModule !== undefined ? baseOpts.wasmModule : compiledWasmModule,
+    };
+    evaluation = await evaluateV2Async(rima, evalOpts);
+  } else {
+    evaluation = evaluateV2(rima, pkOrOptions);
+  }
   lastEvalDurationMs = Number((nowMs() - t0).toFixed(4));
 
   return {

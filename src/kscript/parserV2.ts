@@ -1,7 +1,8 @@
-// Módulo `parserV2`: convierte tokens de K-Script / .koko v2.0 en un AST `Rima`.
+// Módulo `parserV2`: convierte tokens de K-Script / .koko v3.0 en un AST `Rima`.
 // Port directo de `korivm/src/kscript/parser.rs` a TypeScript estricto.
 //
-// Recursión descendente, sin llaves, alineado con `src/kscript/ast.ts` y `lexerV2.ts`.
+// Recursión descendente, sin llaves, alineado con `src/kscript/ast.ts`,
+// `src/kscript/uiAst.ts`, `src/kscript/uiTokens.ts` y `lexerV2.ts`.
 // Rellena `VerbRef.canonicalId` y `SubjectRef.canonicalId` consultando `dictionary.ts`.
 
 import { Lexer, LexError, SpannedToken, Token, tokenKindName } from './lexerV2';
@@ -11,6 +12,10 @@ import {
   createSubjectRef,
   parseResiduoData,
   stripFirmaFromKokoSource,
+  computeModuleHash,
+  parseMemoryBudgetBytes,
+  parseCpuPercent,
+  buildTelemetriaWhitelist,
   type Span,
   type Statement,
   type StatementKind,
@@ -28,6 +33,16 @@ import {
   type CapaItem,
   type ModuloItem,
   type Manifiesto,
+  type IndexBlock,
+  type ModuleEntry,
+  type Seed,
+  type SeedChange,
+  type HistorialBlock,
+  type TelemetriaBlock,
+  type TelemetriaDestino,
+  type DatoPermitido,
+  type RecursosBlock,
+  type ModuleCallExpr,
   type RelationalOp,
   type TopologyItem,
   type ReferenciaBlock,
@@ -41,6 +56,28 @@ import {
   type FileVersion,
   type NamedParam,
 } from './ast';
+import {
+  airScaleFromDashes,
+  createEmptyUiSection,
+  ensureWindRoseSlotDeclared,
+  setWindRoseSlot,
+  windRoseSlotSymbol,
+  type KokoUiSection,
+  type ResponsiveMutation,
+  type UiContent,
+  type UiContentItem,
+  type UiGlyphLayout,
+  type UiGlyphOrientation,
+  type UiModifier,
+  type WindRoseSlot,
+} from './uiAst';
+import {
+  parseUiAlign,
+  parseUiBool,
+  parseUiGridSpec,
+  parseUiTypographyScale,
+  resolveVibeTokens,
+} from './uiTokens';
 import { resolveCanonicalId, resolveSubjectId } from './dictionary';
 
 // ============================================================================
@@ -133,12 +170,25 @@ export class ParserV2 {
           return this.parseFirma(start);
         case 'MANIFIESTO':
           return this.parseManifiesto(start);
+        case 'INDICE':
+          return this.parseIndice(start);
+        case 'HISTORIAL':
+          return this.parseHistorial(start);
+        case 'SEED':
+          return this.parseStandaloneSeed(start);
+        case 'TELEMETRIA':
+        case 'TELEMETRÍA':
+          return this.parseTelemetria(start);
+        case 'RECURSOS':
+          return this.parseRecursos(start);
         case 'COMPOSICION':
           return this.parseComposicion(start);
         case 'MODULOS':
           return this.parseModulos(start);
         case 'MODULO':
           return this.parseStandaloneModulo(start);
+        case 'LLAMAR':
+          return this.parseModuleCall(start);
         case 'CAPA':
           return this.parseStandaloneCapa(start);
         case 'INVARIANT':
@@ -165,10 +215,23 @@ export class ParserV2 {
           return this.parseResidue(start);
         case 'PESOS':
           return this.parseWeights(start);
+        case 'UI':
+          if (this.tokens[this.pos + 1]?.token.type === 'colon') {
+            return this.parseUiSection(start);
+          }
+          break;
         default:
           break;
       }
     }
+
+    if (
+      this.peekWindRoseSlot() !== null ||
+      (this.check('glyphMap') && this.peekWindRoseSlotAt(1) !== null)
+    ) {
+      return this.parseStandaloneWindRoseSection(start);
+    }
+
     return this.parseKScript(start);
   }
 
@@ -186,8 +249,6 @@ export class ParserV2 {
     const key = this.expectIdentifier();
     this.expect('colon');
 
-    // Soportar FIRMA estructurada v2 (`Algoritmo["ML-DSA-44"] | Hash["..."] | Sello["..."]`)
-    // y mantener compatibilidad legacy (`FIRMA: ML-DSA-65-TEST`).
     const isStructured =
       this.peekToken().type === 'identifier' &&
       this.tokens[this.pos + 1]?.token.type === 'openBracket';
@@ -302,6 +363,1154 @@ export class ParserV2 {
     return spanned<StatementKind>({ kind: 'Manifiesto', manifiesto }, start);
   }
 
+  // ---- INDICE / HISTORIAL / SEED ----
+
+  private parseIndice(start: Span): Statement {
+    this.expectKeyword('INDICE');
+    this.expect('colon');
+    this.skipNewlines();
+
+    const modules: ModuleEntry[] = [];
+    while (true) {
+      this.skipNewlines();
+      const isEntry =
+        this.peekIdentifier()?.toLowerCase() === 'modulo' &&
+        this.tokens[this.pos + 1]?.token.type === 'openBracket';
+      if (!isEntry) break;
+
+      this.expectKeyword('modulo');
+      this.expect('openBracket');
+      const tokName = this.peekToken();
+      let name: string;
+      if (tokName.type === 'string' || tokName.type === 'identifier') {
+        this.advance();
+        name = tokName.value.trim();
+      } else {
+        throw this.errAtCurrent(
+          `se esperaba nombre de módulo en INDICE, se encontró ${tokenKindName(tokName)}`
+        );
+      }
+      this.expect('closeBracket');
+      this.expect('equals');
+
+      const hash = this.parseIndiceHash();
+      let size_bytes = 0;
+      const deps: string[] = [];
+      let capacidades: string[] = [];
+      let puede_llamar: string[] = [];
+      let no_puede_llamar: string[] = [];
+
+      while (this.consumeOptional('bar')) {
+        const metaKey = this.expectIdentifier().toLowerCase();
+        switch (metaKey) {
+          case 'size':
+          case 'tamano':
+          case 'tamaño':
+          case 'bytes':
+            size_bytes = this.parseIndiceSize();
+            break;
+          case 'deps':
+          case 'dependencias':
+          case 'dependencies': {
+            this.consumeOptional('colon');
+            this.expect('openBracket');
+            while (!this.check('closeBracket') && !this.checkEof()) {
+              const depTok = this.peekToken();
+              let dep: string;
+              if (depTok.type === 'string' || depTok.type === 'identifier') {
+                this.advance();
+                dep = depTok.value.trim();
+              } else {
+                throw this.errAtCurrent(
+                  `se esperaba dependencia en INDICE, se encontró ${tokenKindName(depTok)}`
+                );
+              }
+              if (dep.length > 0) deps.push(dep);
+              if (!this.consumeOptional('comma')) break;
+            }
+            this.expect('closeBracket');
+            break;
+          }
+          case 'capacidades':
+          case 'capabilities':
+            this.consumeOptional('colon');
+            capacidades = this.parseCapabilityList();
+            break;
+          case 'puede_llamar':
+          case 'puedellamar':
+          case 'can_call':
+            this.consumeOptional('colon');
+            puede_llamar = this.parseCapabilityList();
+            break;
+          case 'no_puede_llamar':
+          case 'nopuedellamar':
+          case 'cannot_call':
+            this.consumeOptional('colon');
+            no_puede_llamar = this.parseCapabilityList();
+            break;
+          default: {
+            this.consumeOptional('colon');
+            if (this.consumeOptional('openBracket')) {
+              while (!this.check('closeBracket') && !this.checkEof()) {
+                this.advance();
+              }
+              this.expect('closeBracket');
+            } else if (
+              !this.check('bar') &&
+              !this.check('semicolon') &&
+              !this.check('newline') &&
+              !this.checkEof()
+            ) {
+              this.advance();
+            }
+            break;
+          }
+        }
+      }
+
+      this.consumeOptional('semicolon');
+      modules.push({
+        name,
+        hash,
+        size_bytes,
+        deps,
+        capacidades,
+        puede_llamar,
+        no_puede_llamar,
+      });
+    }
+
+    this.consumeOptional('semicolon');
+    const index: IndexBlock = { modules };
+    return spanned<StatementKind>({ kind: 'Index', index }, start);
+  }
+
+  private parseIndiceHash(): string {
+    const first = this.peekToken();
+    if (first.type === 'string') {
+      this.advance();
+      const trimmed = first.value.trim();
+      if (!trimmed) {
+        throw this.errAtCurrent('hash vacío en INDICE');
+      }
+      return trimmed;
+    }
+
+    let parts = '';
+    while (
+      !this.check('bar') &&
+      !this.check('semicolon') &&
+      !this.check('newline') &&
+      !this.checkEof()
+    ) {
+      const t = this.peekToken();
+      if (t.type === 'identifier') {
+        parts += t.value;
+        this.advance();
+      } else if (t.type === 'integer') {
+        const spanLen = this.currentSpan().len;
+        const s =
+          t.value >= 0 && spanLen > 0
+            ? String(t.value).padStart(spanLen, '0')
+            : String(t.value);
+        parts += s;
+        this.advance();
+      } else if (t.type === 'colon') {
+        parts += ':';
+        this.advance();
+      } else {
+        throw this.errAtCurrent(`token inválido '${tokenKindName(t)}' en hash de INDICE`);
+      }
+    }
+    const trimmed = parts.trim();
+    if (!trimmed) {
+      throw this.errAtCurrent('se esperaba hash en INDICE');
+    }
+    return trimmed;
+  }
+
+  private parseIndiceSize(): number {
+    const hasColon = this.consumeOptional('colon');
+    const hasBracket = !hasColon && this.consumeOptional('openBracket');
+    if (!hasColon && !hasBracket) {
+      throw this.errAtCurrent("se esperaba ':' o '[' después de size en INDICE");
+    }
+
+    let raw: string;
+    const t = this.peekToken();
+    if (t.type === 'string' || t.type === 'identifier') {
+      this.advance();
+      raw = t.value;
+    } else if (t.type === 'integer') {
+      this.advance();
+      const unit = this.peekIdentifier();
+      if (unit !== null) {
+        this.advance();
+        raw = `${t.value}${unit}`;
+      } else {
+        raw = `${t.value}B`;
+      }
+    } else if (t.type === 'number') {
+      this.advance();
+      const unit = this.peekIdentifier();
+      if (unit !== null) {
+        this.advance();
+        raw = `${t.value}${unit}`;
+      } else {
+        throw this.errAtCurrent('size numérico requiere unidad en INDICE');
+      }
+    } else {
+      throw this.errAtCurrent(`se esperaba tamaño en INDICE, se encontró ${tokenKindName(t)}`);
+    }
+
+    if (hasBracket) {
+      this.expect('closeBracket');
+    }
+
+    const bytes = parseMemoryBudgetBytes(raw);
+    if (bytes !== null) return bytes;
+    const plain = Number.parseInt(raw.trim(), 10);
+    if (!Number.isNaN(plain) && /^\d+$/.test(raw.trim())) {
+      return plain;
+    }
+    throw this.errAtCurrent(`tamaño inválido en INDICE: '${raw}'`);
+  }
+
+  private parseHistorial(start: Span): Statement {
+    this.expectKeyword('HISTORIAL');
+    this.expect('colon');
+
+    const seeds: string[] = [];
+    const seedEntries: Seed[] = [];
+    const peekId = this.peekIdentifier()?.toLowerCase();
+    const nextType = this.tokens[this.pos + 1]?.token.type;
+
+    const isLabeledBracket =
+      (peekId === 'seeds' || peekId === 'seed') && nextType === 'openBracket';
+    const isInlineSeed = peekId === 'seed' && nextType === 'colon';
+
+    if (this.consumeOptional('openBracket')) {
+      while (!this.check('closeBracket') && !this.checkEof()) {
+        seeds.push(this.expectSeedLabel());
+        if (!this.consumeOptional('comma')) break;
+      }
+      this.expect('closeBracket');
+    } else if (isLabeledBracket) {
+      while (true) {
+        this.expectIdentifier();
+        this.expect('openBracket');
+        while (!this.check('closeBracket') && !this.checkEof()) {
+          seeds.push(this.expectSeedLabel());
+          if (!this.consumeOptional('comma')) break;
+        }
+        this.expect('closeBracket');
+        if (!this.consumeOptional('bar')) break;
+      }
+    } else if (
+      !isInlineSeed &&
+      !this.check('semicolon') &&
+      !this.check('newline') &&
+      !this.checkEof()
+    ) {
+      while (true) {
+        seeds.push(this.expectSeedLabel());
+        if (!this.consumeOptional('bar') && !this.consumeOptional('comma')) break;
+      }
+    }
+
+    this.consumeOptional('semicolon');
+
+    while (this.hasSeedBlockAhead()) {
+      this.skipNewlines();
+      this.expectKeyword('SEED');
+      this.expect('colon');
+      const seed = this.parseSeedFields();
+      this.consumeOptional('semicolon');
+      const label =
+        seed.id && seed.id.length > 0
+          ? seed.id
+          : seed.changelog.length > 0
+            ? seed.changelog
+            : seed.after_root;
+      if (label.length > 0) {
+        seeds.push(label);
+      }
+      seedEntries.push(seed);
+    }
+
+    const historial: HistorialBlock = { seeds, seedEntries };
+    return spanned<StatementKind>({ kind: 'Historial', historial }, start);
+  }
+
+  private parseStandaloneSeed(start: Span): Statement {
+    this.expectKeyword('SEED');
+    this.expect('colon');
+    const seed = this.parseSeedFields();
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Seed', seed }, start);
+  }
+
+  private hasSeedBlockAhead(): boolean {
+    let idx = this.pos;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && tok.value.toLowerCase() === 'seed') {
+        return this.tokens[idx + 1]?.token.type === 'colon';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private static isSeedFieldKeyword(ident: string, allowFirma: boolean): boolean {
+    switch (ident.toLowerCase()) {
+      case 'id':
+      case 'nombre':
+      case 'name':
+      case 'target':
+      case 'before_root':
+      case 'beforeroot':
+      case 'before':
+      case 'after_root':
+      case 'afterroot':
+      case 'after':
+      case 'changelog':
+      case 'descripcion':
+      case 'descripción':
+      case 'description':
+      case 'mensaje':
+      case 'cambio':
+      case 'change':
+        return true;
+      case 'firma':
+        return allowFirma;
+      default:
+        return false;
+    }
+  }
+
+  private hasSeedFieldAhead(allowFirma: boolean): boolean {
+    let idx = this.pos;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && ParserV2.isSeedFieldKeyword(tok.value, allowFirma)) {
+        const nextType = this.tokens[idx + 1]?.token.type;
+        return nextType === 'openBracket' || nextType === 'colon';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private static isSeedChangeFieldKeyword(ident: string): boolean {
+    switch (ident.toLowerCase()) {
+      case 'modulo':
+      case 'module':
+      case 'nombre':
+      case 'name':
+      case 'hash_old':
+      case 'hashold':
+      case 'old':
+      case 'anterior':
+      case 'hash_new':
+      case 'hashnew':
+      case 'new':
+      case 'nuevo':
+      case 'patch':
+      case 'recurso':
+      case 'resource':
+      case 'src':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private hasSeedChangeFieldAhead(offset: number): boolean {
+    let idx = offset;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && ParserV2.isSeedChangeFieldKeyword(tok.value)) {
+        return this.tokens[idx + 1]?.token.type === 'openBracket';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private static isSeedFirmaFieldKeyword(ident: string): boolean {
+    switch (ident.toLowerCase()) {
+      case 'algoritmo':
+      case 'algorithm':
+      case 'alg':
+      case 'hash':
+      case 'digest':
+      case 'blake3':
+      case 'sello':
+      case 'firma':
+      case 'signature':
+      case 'sig':
+      case 'publickey':
+      case 'public_key':
+      case 'clavepublica':
+      case 'clave_publica':
+      case 'pk':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private hasSeedFirmaFieldAhead(offset: number): boolean {
+    let idx = offset;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && ParserV2.isSeedFirmaFieldKeyword(tok.value)) {
+        return this.tokens[idx + 1]?.token.type === 'openBracket';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private parseSeedBracketValue(): string {
+    this.expect('openBracket');
+    const first = this.peekToken();
+    if (first.type === 'string') {
+      this.advance();
+      this.expect('closeBracket');
+      return first.value;
+    }
+
+    let parts = '';
+    while (!this.check('closeBracket') && !this.checkEof()) {
+      const t = this.peekToken();
+      if (t.type === 'identifier' || t.type === 'string') {
+        parts += t.value;
+        this.advance();
+      } else if (t.type === 'integer') {
+        const spanLen = this.currentSpan().len;
+        const s =
+          t.value >= 0 && spanLen > 0
+            ? String(t.value).padStart(spanLen, '0')
+            : String(t.value);
+        parts += s;
+        this.advance();
+      } else if (t.type === 'number') {
+        parts += String(t.value);
+        this.advance();
+      } else if (t.type === 'colon') {
+        parts += ':';
+        this.advance();
+      } else if (t.type === 'minus') {
+        parts += '-';
+        this.advance();
+      } else if (t.type === 'dot') {
+        parts += '.';
+        this.advance();
+      } else if (t.type === 'slash') {
+        parts += '/';
+        this.advance();
+      } else {
+        throw this.errAtCurrent(`token inválido '${tokenKindName(t)}' en campo de SEED`);
+      }
+    }
+    this.expect('closeBracket');
+    return parts.trim();
+  }
+
+  private parseSeedChange(): SeedChange {
+    const hasColon = this.consumeOptional('colon');
+    const hasOuterBracket = !hasColon && this.consumeOptional('openBracket');
+    this.skipNewlines();
+
+    const change: SeedChange = { module: '', hash_old: '', hash_new: '', patch: '' };
+    while (true) {
+      const key = this.expectIdentifier();
+      const val = this.parseSeedBracketValue();
+      switch (key.toLowerCase()) {
+        case 'modulo':
+        case 'module':
+        case 'nombre':
+        case 'name':
+          change.module = val;
+          break;
+        case 'hash_old':
+        case 'hashold':
+        case 'old':
+        case 'anterior':
+          change.hash_old = val;
+          break;
+        case 'hash_new':
+        case 'hashnew':
+        case 'new':
+        case 'nuevo':
+          change.hash_new = val;
+          break;
+        case 'patch':
+        case 'recurso':
+        case 'resource':
+        case 'src':
+          change.patch = val;
+          break;
+        default:
+          break;
+      }
+
+      if (this.check('bar') && this.hasSeedChangeFieldAhead(this.pos + 1)) {
+        this.advance();
+        this.skipNewlines();
+        continue;
+      }
+      if (this.hasSeedChangeFieldAhead(this.pos)) {
+        this.skipNewlines();
+        continue;
+      }
+      break;
+    }
+
+    if (hasOuterBracket) {
+      this.expect('closeBracket');
+    }
+    return change;
+  }
+
+  private parseSeedFirma(): FirmaBlock {
+    const hasColon = this.consumeOptional('colon');
+    const hasOuterBracket = !hasColon && this.consumeOptional('openBracket');
+    this.skipNewlines();
+
+    const firma: FirmaBlock = { algoritmo: '' };
+    while (true) {
+      const fieldKey = this.expectIdentifier();
+      const valStr = this.parseSeedBracketValue();
+      switch (fieldKey.toLowerCase()) {
+        case 'algoritmo':
+        case 'algorithm':
+        case 'alg':
+          firma.algoritmo = valStr;
+          break;
+        case 'hash':
+        case 'digest':
+        case 'blake3':
+          firma.hash = valStr;
+          break;
+        case 'sello':
+        case 'firma':
+        case 'signature':
+        case 'sig':
+          firma.sello = valStr;
+          break;
+        case 'publickey':
+        case 'public_key':
+        case 'clavepublica':
+        case 'clave_publica':
+        case 'pk':
+          firma.publicKey = valStr;
+          break;
+        default:
+          break;
+      }
+
+      if (this.check('bar') && this.hasSeedFirmaFieldAhead(this.pos + 1)) {
+        this.advance();
+        this.skipNewlines();
+        continue;
+      }
+      if (this.hasSeedFirmaFieldAhead(this.pos)) {
+        this.skipNewlines();
+        continue;
+      }
+      break;
+    }
+
+    if (hasOuterBracket) {
+      this.expect('closeBracket');
+    }
+    return firma;
+  }
+
+  private parseSeedFields(): Seed {
+    this.skipNewlines();
+    const seed: Seed = {
+      target: '',
+      before_root: '',
+      after_root: '',
+      changes: [],
+      changelog: '',
+    };
+
+    while (this.hasSeedFieldAhead(seed.firma === undefined)) {
+      const key = this.expectIdentifier();
+      switch (key.toLowerCase()) {
+        case 'id':
+        case 'nombre':
+        case 'name':
+          seed.id = this.parseSeedBracketValue();
+          break;
+        case 'target':
+          seed.target = this.parseSeedBracketValue();
+          break;
+        case 'before_root':
+        case 'beforeroot':
+        case 'before':
+          seed.before_root = this.parseSeedBracketValue();
+          break;
+        case 'after_root':
+        case 'afterroot':
+        case 'after':
+          seed.after_root = this.parseSeedBracketValue();
+          break;
+        case 'changelog':
+        case 'descripcion':
+        case 'descripción':
+        case 'description':
+        case 'mensaje':
+          seed.changelog = this.parseSeedBracketValue();
+          break;
+        case 'cambio':
+        case 'change':
+          seed.changes.push(this.parseSeedChange());
+          break;
+        case 'firma':
+          seed.firma = this.parseSeedFirma();
+          break;
+        default:
+          break;
+      }
+
+      if (this.check('semicolon')) break;
+      if (this.consumeOptional('bar')) {
+        this.skipNewlines();
+        continue;
+      }
+      if (this.hasSeedFieldAhead(seed.firma === undefined)) {
+        this.skipNewlines();
+        continue;
+      }
+      break;
+    }
+
+    return seed;
+  }
+
+  private expectSeedLabel(): string {
+    const t = this.peekToken();
+    if (t.type === 'string' || t.type === 'identifier') {
+      this.advance();
+      return t.value.trim();
+    }
+    if (t.type === 'integer') {
+      this.advance();
+      return String(t.value);
+    }
+    throw this.errAtCurrent(`se esperaba seed en HISTORIAL, se encontró ${tokenKindName(t)}`);
+  }
+
+  // ---- TELEMETRIA ----
+
+  private static isTelemetriaFieldKeyword(ident: string): boolean {
+    switch (ident.toLowerCase()) {
+      case 'proposito':
+      case 'propósito':
+      case 'purpose':
+      case 'destinos':
+      case 'destino':
+      case 'datos_permitidos':
+      case 'datospermitidos':
+      case 'dato_permitido':
+      case 'datopermitido':
+      case 'dato':
+      case 'datos_prohibidos':
+      case 'datosprohibidos':
+      case 'prohibidos':
+      case 'frecuencia':
+      case 'frequency':
+      case 'retencion':
+      case 'retención':
+      case 'retention':
+      case 'consentimiento':
+      case 'consent':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private hasTelemetriaFieldAhead(): boolean {
+    let idx = this.pos;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && ParserV2.isTelemetriaFieldKeyword(tok.value)) {
+        const nextType = this.tokens[idx + 1]?.token.type;
+        return nextType === 'openBracket' || nextType === 'colon';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private static isTelemetriaDestinoField(ident: string): boolean {
+    switch (ident.toLowerCase()) {
+      case 'url':
+      case 'endpoint':
+      case 'destino':
+      case 'protocolo':
+      case 'protocol':
+      case 'firma':
+      case 'hash':
+      case 'sello':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private hasTelemetriaDestinoFieldAhead(offset: number): boolean {
+    let idx = offset;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && ParserV2.isTelemetriaDestinoField(tok.value)) {
+        return this.tokens[idx + 1]?.token.type === 'openBracket';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private static isTelemetriaDatoField(ident: string): boolean {
+    switch (ident.toLowerCase()) {
+      case 'nombre':
+      case 'name':
+      case 'dato':
+      case 'tipo':
+      case 'type':
+      case 'rango':
+      case 'range':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private hasTelemetriaDatoFieldAhead(offset: number): boolean {
+    let idx = offset;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && ParserV2.isTelemetriaDatoField(tok.value)) {
+        return this.tokens[idx + 1]?.token.type === 'openBracket';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private parseTelemetriaScalarValue(): string {
+    if (this.check('openBracket')) {
+      return this.parseSeedBracketValue();
+    }
+    if (this.consumeOptional('colon')) {
+      this.skipNewlines();
+      if (this.check('openBracket')) {
+        return this.parseSeedBracketValue();
+      }
+      const t = this.peekToken();
+      if (t.type === 'string' || t.type === 'identifier') {
+        this.advance();
+        return t.value.trim();
+      }
+      if (t.type === 'hertz') {
+        this.advance();
+        return `${t.value}Hz`;
+      }
+      if (t.type === 'integer') {
+        this.advance();
+        const unit = this.peekIdentifier();
+        if (unit !== null) {
+          this.advance();
+          return `${t.value}${unit}`;
+        }
+        return String(t.value);
+      }
+      throw this.errAtCurrent(`valor inválido '${tokenKindName(t)}' en campo de TELEMETRIA`);
+    }
+    throw this.errAtCurrent("se esperaba '[' o ':' en campo de TELEMETRIA");
+  }
+
+  private parseTelemetriaStringList(): string[] {
+    this.consumeOptional('colon');
+    this.skipNewlines();
+    const items: string[] = [];
+    if (this.consumeOptional('openBracket')) {
+      while (!this.check('closeBracket') && !this.checkEof()) {
+        const s = this.expectSeedLabel();
+        if (s.length > 0) items.push(s);
+        if (!this.consumeOptional('comma')) break;
+      }
+      this.expect('closeBracket');
+    } else {
+      const s = this.expectSeedLabel();
+      if (s.length > 0) items.push(s);
+    }
+    return items;
+  }
+
+  private parseTelemetriaSingleDestino(): TelemetriaDestino {
+    const dest: TelemetriaDestino = { url: '', protocolo: '' };
+    while (true) {
+      const key = this.expectIdentifier();
+      const val = this.parseSeedBracketValue();
+      switch (key.toLowerCase()) {
+        case 'url':
+        case 'endpoint':
+        case 'destino':
+          dest.url = val;
+          break;
+        case 'protocolo':
+        case 'protocol':
+          dest.protocolo = val;
+          break;
+        case 'firma':
+        case 'hash':
+        case 'sello':
+          dest.firma = val;
+          break;
+        default:
+          break;
+      }
+
+      if (this.check('bar') && this.hasTelemetriaDestinoFieldAhead(this.pos + 1)) {
+        this.advance();
+        this.skipNewlines();
+        continue;
+      }
+      if (this.hasTelemetriaDestinoFieldAhead(this.pos)) {
+        this.skipNewlines();
+        continue;
+      }
+      break;
+    }
+    return dest;
+  }
+
+  private parseTelemetriaSingleDato(): DatoPermitido {
+    const dato: DatoPermitido = { nombre: '', tipo: '' };
+    while (true) {
+      const key = this.expectIdentifier();
+      const val = this.parseSeedBracketValue();
+      switch (key.toLowerCase()) {
+        case 'nombre':
+        case 'name':
+        case 'dato':
+          dato.nombre = val;
+          break;
+        case 'tipo':
+        case 'type':
+          dato.tipo = val;
+          break;
+        case 'rango':
+        case 'range':
+          dato.rango = val;
+          break;
+        default:
+          break;
+      }
+
+      if (this.check('bar') && this.hasTelemetriaDatoFieldAhead(this.pos + 1)) {
+        this.advance();
+        this.skipNewlines();
+        continue;
+      }
+      if (this.hasTelemetriaDatoFieldAhead(this.pos)) {
+        this.skipNewlines();
+        continue;
+      }
+      break;
+    }
+    return dato;
+  }
+
+  private hasSubblockKeyword(offset: number, keyword: string): boolean {
+    let idx = offset;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && tok.value.toLowerCase() === keyword.toLowerCase()) {
+        const nextType = this.tokens[idx + 1]?.token.type;
+        return nextType === 'colon' || nextType === 'openBracket';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private parseTelemetria(start: Span): Statement {
+    this.expectIdentifier();
+    this.expect('colon');
+    this.skipNewlines();
+
+    const block: TelemetriaBlock = {
+      proposito: '',
+      destinos: [],
+      datos_permitidos: [],
+      datos_prohibidos: [],
+      frecuencia: '',
+      retencion: '',
+      consentimiento: '',
+      whitelist: [],
+    };
+
+    while (this.hasTelemetriaFieldAhead()) {
+      const key = this.expectIdentifier().toLowerCase();
+      switch (key) {
+        case 'proposito':
+        case 'propósito':
+        case 'purpose':
+          block.proposito = this.parseTelemetriaScalarValue();
+          break;
+        case 'frecuencia':
+        case 'frequency':
+          block.frecuencia = this.parseTelemetriaScalarValue();
+          break;
+        case 'retencion':
+        case 'retención':
+        case 'retention':
+          block.retencion = this.parseTelemetriaScalarValue();
+          break;
+        case 'consentimiento':
+        case 'consent':
+          block.consentimiento = this.parseTelemetriaScalarValue();
+          break;
+        case 'datos_prohibidos':
+        case 'datosprohibidos':
+        case 'prohibidos': {
+          const list = this.parseTelemetriaStringList();
+          block.datos_prohibidos.push(...list);
+          break;
+        }
+        case 'destinos':
+        case 'destino': {
+          const hasColon = this.consumeOptional('colon');
+          const hasOuterBracket = !hasColon && this.consumeOptional('openBracket');
+          this.skipNewlines();
+          while (true) {
+            if (this.hasSubblockKeyword(this.pos, 'destino')) {
+              this.expectIdentifier();
+              if (!this.consumeOptional('colon')) {
+                this.consumeOptional('openBracket');
+              }
+              this.skipNewlines();
+              block.destinos.push(this.parseTelemetriaSingleDestino());
+            } else if (this.hasTelemetriaDestinoFieldAhead(this.pos)) {
+              block.destinos.push(this.parseTelemetriaSingleDestino());
+            } else {
+              break;
+            }
+
+            if (
+              this.check('bar') &&
+              (this.hasSubblockKeyword(this.pos + 1, 'destino') ||
+                this.hasTelemetriaDestinoFieldAhead(this.pos + 1))
+            ) {
+              this.advance();
+              this.skipNewlines();
+              continue;
+            }
+            if (this.check('comma')) {
+              this.advance();
+              this.skipNewlines();
+              continue;
+            }
+            if (this.hasSubblockKeyword(this.pos, 'destino')) {
+              this.skipNewlines();
+              continue;
+            }
+            break;
+          }
+          if (hasOuterBracket) {
+            this.expect('closeBracket');
+          }
+          break;
+        }
+        case 'datos_permitidos':
+        case 'datospermitidos':
+        case 'dato_permitido':
+        case 'datopermitido':
+        case 'dato': {
+          const hasColon = this.consumeOptional('colon');
+          const hasOuterBracket = !hasColon && this.consumeOptional('openBracket');
+          this.skipNewlines();
+          while (true) {
+            if (
+              this.hasSubblockKeyword(this.pos, 'dato') ||
+              this.hasSubblockKeyword(this.pos, 'dato_permitido')
+            ) {
+              this.expectIdentifier();
+              if (!this.consumeOptional('colon')) {
+                this.consumeOptional('openBracket');
+              }
+              this.skipNewlines();
+              block.datos_permitidos.push(this.parseTelemetriaSingleDato());
+            } else if (this.hasTelemetriaDatoFieldAhead(this.pos)) {
+              block.datos_permitidos.push(this.parseTelemetriaSingleDato());
+            } else {
+              break;
+            }
+
+            if (
+              this.check('bar') &&
+              (this.hasSubblockKeyword(this.pos + 1, 'dato') ||
+                this.hasSubblockKeyword(this.pos + 1, 'dato_permitido') ||
+                this.hasTelemetriaDatoFieldAhead(this.pos + 1))
+            ) {
+              this.advance();
+              this.skipNewlines();
+              continue;
+            }
+            if (this.check('comma')) {
+              this.advance();
+              this.skipNewlines();
+              continue;
+            }
+            if (
+              this.hasSubblockKeyword(this.pos, 'dato') ||
+              this.hasSubblockKeyword(this.pos, 'dato_permitido')
+            ) {
+              this.skipNewlines();
+              continue;
+            }
+            break;
+          }
+          if (hasOuterBracket) {
+            this.expect('closeBracket');
+          }
+          break;
+        }
+        default:
+          break;
+      }
+
+      if (this.check('semicolon')) break;
+      if (this.consumeOptional('bar')) {
+        this.skipNewlines();
+        continue;
+      }
+      if (this.hasTelemetriaFieldAhead()) {
+        this.skipNewlines();
+        continue;
+      }
+      break;
+    }
+
+    this.consumeOptional('semicolon');
+    block.whitelist = buildTelemetriaWhitelist(
+      block.destinos,
+      block.datos_permitidos,
+      block.datos_prohibidos
+    );
+    return spanned<StatementKind>({ kind: 'Telemetria', telemetria: block }, start);
+  }
+
+  // ---- RECURSOS ----
+
+  private parseRecursos(start: Span): Statement {
+    this.expectKeyword('RECURSOS');
+    this.expect('colon');
+
+    const recursos: RecursosBlock = {};
+    while (true) {
+      const key = this.expectIdentifier();
+      this.expect('openBracket');
+      const param = this.parseParam();
+      let rawVal: string;
+      if (param.kind === 'String' || param.kind === 'Identifier') {
+        rawVal = param.value;
+      } else if (param.kind === 'Integer' || param.kind === 'Number') {
+        const unit = this.peekIdentifier();
+        if (unit !== null) {
+          this.advance();
+          rawVal = `${param.value}${unit}`;
+        } else {
+          rawVal = String(param.value);
+        }
+      } else {
+        throw this.errAtCurrent(`valor inválido para campo '${key}' en RECURSOS`);
+      }
+      this.expect('closeBracket');
+      const valStr = rawVal.trim();
+
+      switch (key.toLowerCase()) {
+        case 'memoria_max':
+        case 'memoriamax':
+        case 'memoria':
+        case 'memory_max':
+        case 'memory':
+          if (parseMemoryBudgetBytes(valStr) === null) {
+            throw this.errAtCurrent(`unidad de memoria inválida en RECURSOS (${key}): '${valStr}'`);
+          }
+          recursos.memoriaMax = valStr;
+          break;
+        case 'gpu_max':
+        case 'gpumax':
+        case 'gpu':
+        case 'vram_max':
+        case 'vram':
+          if (parseMemoryBudgetBytes(valStr) === null) {
+            throw this.errAtCurrent(`unidad de GPU inválida en RECURSOS (${key}): '${valStr}'`);
+          }
+          recursos.gpuMax = valStr;
+          break;
+        case 'cpu_max':
+        case 'cpumax':
+        case 'cpu':
+          if (parseCpuPercent(valStr) === null) {
+            throw this.errAtCurrent(`porcentaje de CPU inválido en RECURSOS (${key}): '${valStr}'`);
+          }
+          recursos.cpuMax = valStr;
+          break;
+        default:
+          break;
+      }
+
+      if (!this.consumeOptional('bar')) break;
+    }
+    this.consumeOptional('semicolon');
+    return spanned<StatementKind>({ kind: 'Recursos', recursos }, start);
+  }
+
+  // ---- COMPOSICION & MODULOS & CAPACIDADES ----
+
   private parseComposicion(start: Span): Statement {
     this.expectKeyword('COMPOSICION');
     this.expect('colon');
@@ -377,6 +1586,122 @@ export class ParserV2 {
     return spanned<StatementKind>({ kind: 'Composicion', capas }, start);
   }
 
+  private static isModuloFieldKeyword(key: string): boolean {
+    switch (key.toLowerCase()) {
+      case 'nombre':
+      case 'name':
+      case 'tipo':
+      case 'type':
+      case 'lazy':
+      case 'sandbox':
+      case 'z':
+      case 'zindex':
+      case 'depth':
+      case 'modo':
+      case 'blend':
+      case 'blendmode':
+      case 'recurso':
+      case 'resource':
+      case 'src':
+      case 'imagen':
+      case 'audio':
+      case 'modelo':
+      case 'capacidades':
+      case 'capabilities':
+      case 'puede_llamar':
+      case 'puedellamar':
+      case 'can_call':
+      case 'no_puede_llamar':
+      case 'nopuedellamar':
+      case 'cannot_call':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private hasModuloFieldAhead(): boolean {
+    let idx = this.pos;
+    while (idx < this.tokens.length) {
+      const tok = this.tokens[idx].token;
+      if (tok.type === 'newline' || tok.type === 'comment') {
+        idx++;
+        continue;
+      }
+      if (tok.type === 'identifier' && ParserV2.isModuloFieldKeyword(tok.value)) {
+        const nextType = this.tokens[idx + 1]?.token.type;
+        return nextType === 'openBracket' || nextType === 'colon';
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private parseCapabilityTokenStr(): string {
+    const first = this.peekToken();
+    if (first.type === 'string') {
+      this.advance();
+      const trimmed = first.value.trim();
+      if (!trimmed) {
+        throw this.errAtCurrent('entrada vacía en lista de capacidades');
+      }
+      return trimmed;
+    }
+
+    let buf = '';
+    while (
+      !this.check('comma') &&
+      !this.check('openBracket') &&
+      !this.check('closeBracket') &&
+      !this.check('bar') &&
+      !this.check('semicolon') &&
+      !this.check('newline') &&
+      !this.checkEof()
+    ) {
+      const t = this.peekToken();
+      if (t.type === 'identifier') {
+        buf += t.value;
+        this.advance();
+      } else if (t.type === 'integer' || t.type === 'number') {
+        buf += String(t.value);
+        this.advance();
+      } else if (t.type === 'colon') {
+        buf += ':';
+        this.advance();
+      } else if (t.type === 'dot') {
+        buf += '.';
+        this.advance();
+      } else if (t.type === 'minus') {
+        buf += '-';
+        this.advance();
+      } else if (t.type === 'slash') {
+        buf += '/';
+        this.advance();
+      } else {
+        throw this.errAtCurrent(
+          `token inesperado ${tokenKindName(t)} en capacidad o llamada`
+        );
+      }
+    }
+
+    const trimmed = buf.trim();
+    if (!trimmed) {
+      throw this.errAtCurrent('se esperaba capacidad o llamada');
+    }
+    return trimmed;
+  }
+
+  private parseCapabilityList(): string[] {
+    this.expect('openBracket');
+    const items: string[] = [];
+    while (!this.check('closeBracket') && !this.checkEof()) {
+      items.push(this.parseCapabilityTokenStr());
+      if (!this.consumeOptional('comma')) break;
+    }
+    this.expect('closeBracket');
+    return items;
+  }
+
   private parseModuloFields(): ModuloItem {
     let nombre = 'Modulo';
     let tipo = 'app';
@@ -385,72 +1710,144 @@ export class ParserV2 {
     let z = 0;
     let recurso = '';
     let modo: string | undefined;
+    let capacidades: string[] = [];
+    let puede_llamar: string[] = [];
+    let no_puede_llamar: string[] = [];
+
+    const first = this.peekToken();
+    const nextType = this.tokens[this.pos + 1]?.token.type;
+    const isBareName =
+      (first.type === 'identifier' || first.type === 'string') &&
+      nextType !== 'openBracket' &&
+      nextType !== 'colon';
+
+    if (isBareName) {
+      nombre = first.value.trim();
+      this.advance();
+      this.consumeOptional('bar');
+      if (this.hasModuloFieldAhead()) {
+        this.skipNewlines();
+      } else {
+        return {
+          nombre,
+          tipo,
+          lazy,
+          sandbox,
+          z,
+          recurso,
+          ...(modo !== undefined ? { modo } : {}),
+          activo: !lazy,
+          hash: computeModuleHash(recurso),
+          capacidades,
+          puede_llamar,
+          no_puede_llamar,
+          restringido: false,
+        };
+      }
+    }
 
     while (true) {
       const fieldKey = this.expectIdentifier();
-      this.expect('openBracket');
-      const param = this.parseParam();
-      this.expect('closeBracket');
+      const keyLower = fieldKey.toLowerCase();
 
-      let valStr = '';
-      if (param.kind === 'String' || param.kind === 'Identifier') {
-        valStr = param.value;
-      } else if (param.kind === 'Integer' || param.kind === 'Number') {
-        valStr = String(param.value);
-      }
-
-      const lower = valStr.trim().toLowerCase();
-
-      switch (fieldKey.toLowerCase()) {
-        case 'nombre':
-        case 'name':
-          nombre = valStr;
-          break;
-        case 'tipo':
-        case 'type':
-          tipo = valStr;
-          break;
-        case 'lazy':
-          if (lower === 'false' || lower === '0' || lower === 'no') {
-            lazy = false;
-          } else if (lower === 'true' || lower === '1' || lower === 'si') {
-            lazy = true;
-          }
-          break;
-        case 'sandbox':
-          if (lower === 'false' || lower === '0' || lower === 'no') {
-            sandbox = false;
-          } else if (lower === 'true' || lower === '1' || lower === 'si') {
-            sandbox = true;
-          }
-          break;
-        case 'z':
-        case 'zindex':
-        case 'depth': {
-          const n = Number(valStr);
-          z = Number.isFinite(n) ? Math.trunc(n) : 0;
-          break;
+      if (
+        keyLower === 'capacidades' ||
+        keyLower === 'capabilities' ||
+        keyLower === 'puede_llamar' ||
+        keyLower === 'puedellamar' ||
+        keyLower === 'can_call' ||
+        keyLower === 'no_puede_llamar' ||
+        keyLower === 'nopuedellamar' ||
+        keyLower === 'cannot_call'
+      ) {
+        this.consumeOptional('colon');
+        const list = this.parseCapabilityList();
+        if (keyLower === 'capacidades' || keyLower === 'capabilities') {
+          capacidades = list;
+        } else if (
+          keyLower === 'puede_llamar' ||
+          keyLower === 'puedellamar' ||
+          keyLower === 'can_call'
+        ) {
+          puede_llamar = list;
+        } else {
+          no_puede_llamar = list;
         }
-        case 'modo':
-        case 'blend':
-        case 'blendmode':
-          modo = valStr;
-          break;
-        case 'recurso':
-        case 'resource':
-        case 'src':
-        case 'imagen':
-        case 'audio':
-        case 'modelo':
-          recurso = valStr;
-          break;
-        default:
-          break;
+      } else {
+        this.expect('openBracket');
+        const param = this.parseParam();
+        this.expect('closeBracket');
+
+        let valStr = '';
+        if (param.kind === 'String' || param.kind === 'Identifier') {
+          valStr = param.value;
+        } else if (param.kind === 'Integer' || param.kind === 'Number') {
+          valStr = String(param.value);
+        }
+
+        const lower = valStr.trim().toLowerCase();
+
+        switch (keyLower) {
+          case 'nombre':
+          case 'name':
+            nombre = valStr;
+            break;
+          case 'tipo':
+          case 'type':
+            tipo = valStr;
+            break;
+          case 'lazy':
+            if (lower === 'false' || lower === '0' || lower === 'no') {
+              lazy = false;
+            } else if (lower === 'true' || lower === '1' || lower === 'si') {
+              lazy = true;
+            }
+            break;
+          case 'sandbox':
+            if (lower === 'false' || lower === '0' || lower === 'no') {
+              sandbox = false;
+            } else if (lower === 'true' || lower === '1' || lower === 'si') {
+              sandbox = true;
+            }
+            break;
+          case 'z':
+          case 'zindex':
+          case 'depth': {
+            const n = Number(valStr);
+            z = Number.isFinite(n) ? Math.trunc(n) : 0;
+            break;
+          }
+          case 'modo':
+          case 'blend':
+          case 'blendmode':
+            modo = valStr;
+            break;
+          case 'recurso':
+          case 'resource':
+          case 'src':
+          case 'imagen':
+          case 'audio':
+          case 'modelo':
+            recurso = valStr;
+            break;
+          default:
+            break;
+        }
       }
 
-      if (!this.consumeOptional('bar')) break;
+      if (this.consumeOptional('bar')) {
+        this.skipNewlines();
+        continue;
+      }
+      if (this.hasModuloFieldAhead()) {
+        this.skipNewlines();
+        continue;
+      }
+      break;
     }
 
+    const restringido =
+      capacidades.length > 0 || puede_llamar.length > 0 || no_puede_llamar.length > 0;
     return {
       nombre,
       tipo,
@@ -459,6 +1856,12 @@ export class ParserV2 {
       z,
       recurso,
       ...(modo !== undefined ? { modo } : {}),
+      activo: !lazy,
+      hash: computeModuleHash(recurso),
+      capacidades,
+      puede_llamar,
+      no_puede_llamar,
+      restringido,
     };
   }
 
@@ -490,6 +1893,68 @@ export class ParserV2 {
     const modulo = this.parseModuloFields();
     this.consumeOptional('semicolon');
     return spanned<StatementKind>({ kind: 'Modulos', modulos: [modulo] }, start);
+  }
+
+  private parseModuleCall(start: Span): Statement {
+    this.expectKeyword('LLAMAR');
+    this.expect('colon');
+
+    let moduleName = '';
+    let action = '';
+    let requiredCapability: string | undefined;
+
+    const isBracketed = this.tokens[this.pos + 1]?.token.type === 'openBracket';
+    if (isBracketed) {
+      while (true) {
+        const key = this.expectIdentifier().toLowerCase();
+        this.expect('openBracket');
+        const val = this.parseCapabilityTokenStr();
+        this.expect('closeBracket');
+        if (key === 'modulo' || key === 'module' || key === 'origen') {
+          moduleName = val;
+        } else if (
+          key === 'accion' ||
+          key === 'acción' ||
+          key === 'action' ||
+          key === 'destino'
+        ) {
+          action = val;
+        } else if (key === 'capacidad' || key === 'capability') {
+          requiredCapability = val;
+        }
+        if (!this.consumeOptional('bar')) break;
+      }
+    } else {
+      const modTok = this.peekToken();
+      if (modTok.type === 'string' || modTok.type === 'identifier') {
+        this.advance();
+        moduleName = modTok.value.trim();
+      } else {
+        throw this.errAtCurrent(
+          `se esperaba módulo en LLAMAR, se encontró ${tokenKindName(modTok)}`
+        );
+      }
+      this.expect('arrow');
+      action = this.parseCapabilityTokenStr();
+      if (this.consumeOptional('bar')) {
+        const capOrKey = this.parseCapabilityTokenStr();
+        if (this.consumeOptional('openBracket')) {
+          const cap = this.parseCapabilityTokenStr();
+          this.expect('closeBracket');
+          requiredCapability = cap;
+        } else {
+          requiredCapability = capOrKey;
+        }
+      }
+    }
+
+    this.consumeOptional('semicolon');
+    const call: ModuleCallExpr = {
+      module: moduleName,
+      action,
+      ...(requiredCapability !== undefined ? { requiredCapability } : {}),
+    };
+    return spanned<StatementKind>({ kind: 'ModuleCall', call }, start);
   }
 
   private parseStandaloneCapa(start: Span): Statement {
@@ -920,8 +2385,6 @@ export class ParserV2 {
   }
 
   // ---- Pesos ----
-  // Nota de paridad con korivm/src/kscript/parser.rs: el parser construye WeightsBlock
-  // sin validar que sumen 1.0; esa verificación ocurre en el evaluador (validateWeightsSum).
 
   private parseWeights(start: Span): Statement {
     this.expectKeyword('PESOS');
@@ -1217,6 +2680,647 @@ export class ParserV2 {
     return { name, children: [], isLeaf: true };
   }
 
+  // ---- UI / K-CSS / Ayni (Rosa de los Vientos + Aire + Ui:) ----
+
+  private static tokenToWindRoseSlot(tok: Token): WindRoseSlot | null {
+    switch (tok.type) {
+      case 'windRoseNorth':
+        return 'North';
+      case 'windRoseNorthSub':
+        return 'NorthSub';
+      case 'windRoseWest':
+        return 'West';
+      case 'windRoseWestTotal':
+        return 'WestTotal';
+      case 'windRoseCenter':
+        return 'Center';
+      case 'windRoseEast':
+        return 'East';
+      case 'windRoseSouth':
+        return 'South';
+      default:
+        return null;
+    }
+  }
+
+  private peekWindRoseSlot(): WindRoseSlot | null {
+    return ParserV2.tokenToWindRoseSlot(this.peekToken());
+  }
+
+  private peekWindRoseSlotAt(offset: number): WindRoseSlot | null {
+    const entry = this.tokens[this.pos + offset];
+    return entry ? ParserV2.tokenToWindRoseSlot(entry.token) : null;
+  }
+
+  private parseUiSection(start: Span): Statement {
+    this.expectKeyword('UI');
+    this.expect('colon');
+    const name = this.expectIdentifier();
+    const section = createEmptyUiSection(name);
+
+    if (this.check('openBracket')) {
+      section.windowControls = this.parseUiHeaderBracketTag();
+    }
+    this.consumeOptional('semicolon');
+
+    while (true) {
+      this.skipNewlines();
+      if (this.checkEof()) break;
+
+      if (this.check('glyphMap')) {
+        if (this.peekWindRoseSlotAt(1) !== null) {
+          this.parseUiMapWindRoseLine(section);
+        } else {
+          this.parseUiMapBracketLine(section);
+        }
+      } else if (this.peekWindRoseSlot() !== null) {
+        this.parseUiWindRoseLine(section);
+      } else if (this.check('glyphVertical') || this.check('glyphHorizontal')) {
+        const gl = this.parseUiGlyphLayoutLine();
+        ParserV2.applyModifiersToSection(section, gl.modifiers, false);
+        section.glyphLayouts.push(gl);
+      } else if (this.check('modifier')) {
+        const mods = this.parseUiModifiers();
+        ParserV2.applyModifiersToSection(section, mods, true);
+        this.consumeOptional('semicolon');
+      } else {
+        break;
+      }
+    }
+
+    return spanned<StatementKind>({ kind: 'UiSection', section }, start);
+  }
+
+  private parseStandaloneWindRoseSection(start: Span): Statement {
+    const section = createEmptyUiSection('default');
+    if (this.check('glyphMap')) {
+      this.parseUiMapWindRoseLine(section);
+    } else {
+      this.parseUiWindRoseLine(section);
+    }
+    return spanned<StatementKind>({ kind: 'UiSection', section }, start);
+  }
+
+  private parseUiHeaderBracketTag(): string {
+    this.expect('openBracket');
+    const parts: string[] = [];
+    while (!this.check('closeBracket')) {
+      if (this.check('newline') || this.checkEof()) {
+        throw this.errAtCurrent("corchete de cabecera UI sin cierre ']'");
+      }
+      const t = this.peekToken();
+      let part: string;
+      if (t.type === 'airDash') {
+        part = '-'.repeat(t.count);
+      } else if (t.type === 'minus') {
+        part = '-';
+      } else if (t.type === 'windowSquare') {
+        part = '▢';
+      } else if (t.type === 'identifier' || t.type === 'string') {
+        part = t.value;
+      } else if (t.type === 'integer' || t.type === 'number') {
+        part = String(t.value);
+      } else {
+        part = tokenKindName(t).replace(/^'|'$/g, '');
+      }
+      parts.push(part);
+      this.advance();
+    }
+    this.expect('closeBracket');
+    return parts.join(' ');
+  }
+
+  private parseUiMapWindRoseLine(section: KokoUiSection): void {
+    this.expect('glyphMap');
+    while (true) {
+      const slot = this.peekWindRoseSlot();
+      if (!slot) break;
+      this.advance();
+      ensureWindRoseSlotDeclared(section.windRose, slot);
+    }
+    const mods = this.parseUiModifiers();
+    ParserV2.applyModifiersToSection(section, mods, true);
+    this.consumeOptional('semicolon');
+  }
+
+  private parseUiMapBracketLine(section: KokoUiSection): void {
+    this.expect('glyphMap');
+    this.expect('openBracket');
+    const secs: LayoutSection[] = [this.parseUiMapSectionNode(section)];
+    while (this.consumeOptional('slash')) {
+      secs.push(this.parseUiMapSectionNode(section));
+    }
+    this.expect('closeBracket');
+    const mods = this.parseUiModifiers();
+    ParserV2.applyModifiersToSection(section, mods, true);
+    this.consumeOptional('semicolon');
+    section.mapSections.push(...secs);
+  }
+
+  private parseUiMapSectionNode(section: KokoUiSection): LayoutSection {
+    if (this.check('openBracket')) {
+      this.advance();
+      const children: LayoutSection[] = [this.parseUiMapSectionNode(section)];
+      while (this.consumeOptional('slash')) {
+        children.push(this.parseUiMapSectionNode(section));
+      }
+      this.expect('closeBracket');
+      return { name: '(grupo)', children, isLeaf: false };
+    }
+    const name = this.expectIdentifier();
+    const mods = this.parseUiModifiers();
+    ParserV2.applyModifiersToSection(section, mods, false);
+    return { name, children: [], isLeaf: true };
+  }
+
+  private parseUiWindRoseLine(section: KokoUiSection): void {
+    const slot = this.peekWindRoseSlot();
+    if (!slot) {
+      throw this.errAtCurrent('se esperaba glifo de Rosa de los Vientos');
+    }
+    this.advance();
+
+    if (this.consumeOptional('colon')) {
+      const content = this.parseUiContentUntil(false);
+      ParserV2.applyModifiersToSection(section, content.modifiers, false);
+      setWindRoseSlot(section.windRose, slot, content);
+      this.consumeOptional('semicolon');
+    } else if (this.consumeOptional('gt')) {
+      const condWords: string[] = [];
+      while (!this.check('gt')) {
+        if (this.check('newline') || this.checkEof()) {
+          throw this.errAtCurrent("se esperaba '>' en mutación responsiva de UI");
+        }
+        const t = this.peekToken();
+        if (t.type === 'identifier' || t.type === 'string') {
+          condWords.push(t.value);
+          this.advance();
+        } else if (t.type === 'integer') {
+          condWords.push(String(t.value));
+          this.advance();
+        } else {
+          throw this.errAtCurrent(
+            `token inesperado '${tokenKindName(t)}' en condición responsiva`
+          );
+        }
+      }
+      this.expect('gt');
+      const targetSlot = this.peekWindRoseSlot();
+      if (!targetSlot) {
+        throw this.errAtCurrent(
+          "se esperaba slot destino de Rosa de los Vientos tras '>'"
+        );
+      }
+      this.advance();
+      const modifiers = this.parseUiModifiers();
+      ParserV2.applyModifiersToSection(section, modifiers, true);
+      ensureWindRoseSlotDeclared(section.windRose, slot);
+      ensureWindRoseSlotDeclared(section.windRose, targetSlot);
+      const mut: ResponsiveMutation = {
+        sourceSlot: slot,
+        condition: condWords.join(' '),
+        targetSlot,
+        modifiers,
+      };
+      section.responsive.push(mut);
+      this.consumeOptional('semicolon');
+    } else {
+      ensureWindRoseSlotDeclared(section.windRose, slot);
+      while (true) {
+        const nextSlot = this.peekWindRoseSlot();
+        if (!nextSlot) break;
+        this.advance();
+        ensureWindRoseSlotDeclared(section.windRose, nextSlot);
+      }
+      const mods = this.parseUiModifiers();
+      ParserV2.applyModifiersToSection(section, mods, true);
+      this.consumeOptional('semicolon');
+    }
+  }
+
+  private parseUiContentUntil(stopAtCloseBracket: boolean): UiContent {
+    const items: UiContentItem[] = [];
+    const modifiers: UiModifier[] = [];
+    const pendingWords: string[] = [];
+    const rawParts: string[] = [];
+
+    const flushWords = () => {
+      if (pendingWords.length > 0) {
+        items.push({ kind: 'Text', text: pendingWords.join(' ') });
+        pendingWords.length = 0;
+      }
+    };
+
+    while (true) {
+      if (this.check('newline') || this.check('semicolon') || this.checkEof()) {
+        break;
+      }
+      if (stopAtCloseBracket && this.check('closeBracket')) {
+        break;
+      }
+
+      const slot = this.peekWindRoseSlot();
+      if (slot !== null) {
+        flushWords();
+        this.advance();
+        items.push({ kind: 'SlotRef', slot });
+        rawParts.push(windRoseSlotSymbol(slot));
+        continue;
+      }
+
+      const t = this.peekToken();
+      if (t.type === 'airDash') {
+        flushWords();
+        this.advance();
+        items.push({
+          kind: 'Air',
+          scale: airScaleFromDashes(t.count),
+          dashes: t.count,
+        });
+        rawParts.push('-'.repeat(t.count));
+      } else if (t.type === 'minus') {
+        flushWords();
+        this.advance();
+        items.push({
+          kind: 'Air',
+          scale: { kind: 'Zero' },
+          dashes: 1,
+        });
+        rawParts.push('-');
+      } else if (t.type === 'identifier' || t.type === 'string') {
+        rawParts.push(t.value);
+        pendingWords.push(t.value);
+        this.advance();
+      } else if (t.type === 'integer' || t.type === 'number') {
+        const s = String(t.value);
+        rawParts.push(s);
+        pendingWords.push(s);
+        this.advance();
+      } else if (t.type === 'openParen') {
+        const options = this.parseUiParenOptions();
+        const label = pendingWords.join(' ');
+        pendingWords.length = 0;
+        rawParts.push(`${label}(${options.join(', ')})`);
+        items.push({ kind: 'Widget', label, options, modifiers: [] });
+      } else if (t.type === 'openBracket') {
+        flushWords();
+        this.advance();
+        const inner = this.parseUiContentUntil(true);
+        this.expect('closeBracket');
+        rawParts.push(`[${inner.raw}]`);
+        modifiers.push(...inner.modifiers);
+        items.push({ kind: 'Group', items: inner.items });
+      } else if (t.type === 'modifier') {
+        flushWords();
+        const m = this.parseUiModifier();
+        rawParts.push(`~${m.key}`);
+        modifiers.push(m);
+      } else if (
+        t.type === 'bar' ||
+        t.type === 'slash' ||
+        t.type === 'comma' ||
+        t.type === 'colon'
+      ) {
+        flushWords();
+        this.advance();
+      } else {
+        throw this.errAtCurrent(`token inesperado ${tokenKindName(t)} dentro de contenido UI`);
+      }
+    }
+
+    flushWords();
+    return {
+      raw: rawParts.join(' '),
+      items,
+      modifiers,
+    };
+  }
+
+  private parseUiParenOptions(): string[] {
+    this.expect('openParen');
+    const options: string[] = [];
+    const current: string[] = [];
+    while (!this.check('closeParen')) {
+      if (this.check('newline') || this.checkEof()) {
+        throw this.errAtCurrent("paréntesis '(' sin cierre ')' en item UI");
+      }
+      if (this.consumeOptional('comma')) {
+        if (current.length > 0) {
+          options.push(current.join(' '));
+          current.length = 0;
+        }
+        continue;
+      }
+      const t = this.peekToken();
+      if (t.type === 'identifier' || t.type === 'string') {
+        current.push(t.value);
+        this.advance();
+      } else if (t.type === 'integer' || t.type === 'number') {
+        current.push(String(t.value));
+        this.advance();
+      } else {
+        throw this.errAtCurrent(
+          `token inesperado ${tokenKindName(t)} dentro de opciones '(...)'`
+        );
+      }
+    }
+    if (current.length > 0) {
+      options.push(current.join(' '));
+    }
+    this.expect('closeParen');
+    return options;
+  }
+
+  private parseUiGlyphLayoutLine(): UiGlyphLayout {
+    let orientation: UiGlyphOrientation;
+    if (this.check('glyphVertical')) {
+      this.advance();
+      orientation = 'Vertical';
+    } else if (this.check('glyphHorizontal')) {
+      this.advance();
+      orientation = 'Horizontal';
+    } else {
+      throw this.errAtCurrent("se esperaba glifo de layout '•|' o '•-'");
+    }
+
+    let columns: number | undefined;
+    if (this.consumeOptional('colon')) {
+      if (this.check('integer')) {
+        columns = this.expectInteger();
+        this.consumeOptional('colon');
+      }
+    } else if (this.check('integer')) {
+      columns = this.expectInteger();
+      this.consumeOptional('colon');
+    }
+
+    const items: UiContentItem[] = [];
+    const modifiers: UiModifier[] = [];
+
+    while (true) {
+      const labelWords: string[] = [];
+      let options: string[] = [];
+      let hasParen = false;
+      let itemMods: UiModifier[] = [];
+
+      while (true) {
+        if (
+          this.check('bar') ||
+          this.check('newline') ||
+          this.check('semicolon') ||
+          this.checkEof()
+        ) {
+          break;
+        }
+        const t = this.peekToken();
+        if (t.type === 'identifier' || t.type === 'string') {
+          labelWords.push(t.value);
+          this.advance();
+        } else if (t.type === 'integer' || t.type === 'number') {
+          labelWords.push(String(t.value));
+          this.advance();
+        } else if (t.type === 'openParen') {
+          options = this.parseUiParenOptions();
+          hasParen = true;
+        } else if (t.type === 'airDash') {
+          if (labelWords.length > 0 || hasParen) {
+            items.push({
+              kind: 'Widget',
+              label: labelWords.join(' '),
+              options,
+              modifiers: itemMods,
+            });
+            labelWords.length = 0;
+            options = [];
+            hasParen = false;
+            itemMods = [];
+          }
+          this.advance();
+          items.push({
+            kind: 'Air',
+            scale: airScaleFromDashes(t.count),
+            dashes: t.count,
+          });
+        } else if (t.type === 'modifier') {
+          const m = this.parseUiModifier();
+          itemMods.push(m);
+          modifiers.push(m);
+        } else {
+          throw this.errAtCurrent(
+            `token inesperado ${tokenKindName(t)} en barra de layout UI`
+          );
+        }
+      }
+
+      if (labelWords.length > 0 || hasParen) {
+        items.push({
+          kind: 'Widget',
+          label: labelWords.join(' '),
+          options,
+          modifiers: itemMods,
+        });
+      }
+
+      if (!this.consumeOptional('bar')) break;
+    }
+    this.consumeOptional('semicolon');
+
+    return {
+      orientation,
+      ...(columns !== undefined ? { columns } : {}),
+      items,
+      modifiers,
+    };
+  }
+
+  private parseUiModifiers(): UiModifier[] {
+    const mods: UiModifier[] = [];
+    while (this.check('modifier')) {
+      mods.push(this.parseUiModifier());
+    }
+    return mods;
+  }
+
+  private parseUiModifier(): UiModifier {
+    const t = this.peekToken();
+    if (t.type !== 'modifier') {
+      throw this.errAtCurrent('se esperaba modificador (~)');
+    }
+    const key = t.value;
+    this.advance();
+
+    let value: string | undefined;
+    let numericValue: number | undefined;
+
+    if (this.consumeOptional('colon')) {
+      const valTok = this.peekToken();
+      if (valTok.type === 'integer') {
+        this.advance();
+        value = String(valTok.value);
+        numericValue = valTok.value;
+      } else if (valTok.type === 'number') {
+        this.advance();
+        value = String(valTok.value);
+      } else if (valTok.type === 'string') {
+        this.advance();
+        value = valTok.value;
+      } else if (valTok.type === 'identifier') {
+        let val = valTok.value;
+        const firstSpan = this.currentSpan();
+        let lastEnd = firstSpan.offset + firstSpan.len;
+        this.advance();
+
+        while (!this.checkEof()) {
+          const dashSpan = this.currentSpan();
+          const dashTok = this.peekToken();
+          const isSingleDash =
+            ((dashTok.type === 'airDash' && dashTok.count === 1) ||
+              dashTok.type === 'minus') &&
+            dashSpan.offset === lastEnd;
+          if (!isSingleDash) break;
+
+          this.advance();
+          val += '-';
+          lastEnd = dashSpan.offset + dashSpan.len;
+
+          const partSpan = this.currentSpan();
+          const partTok = this.peekToken();
+          if (partSpan.offset === lastEnd && partTok.type === 'identifier') {
+            this.advance();
+            val += partTok.value;
+            lastEnd = partSpan.offset + partSpan.len;
+          }
+        }
+        value = val;
+      } else if (valTok.type === 'openBracket') {
+        value = this.parseUiModifierBracket(key);
+      } else {
+        throw this.errAtCurrent(
+          `valor inesperado ${tokenKindName(valTok)} después de '~${key}:'`
+        );
+      }
+    }
+
+    return {
+      key,
+      ...(value !== undefined ? { value } : {}),
+      ...(numericValue !== undefined ? { numericValue } : {}),
+    };
+  }
+
+  private parseUiModifierBracket(key: string): string {
+    const openSpan = this.currentSpan();
+    this.expect('openBracket');
+    let depth = 1;
+    let inner = '';
+    let lastEnd = openSpan.offset + openSpan.len;
+
+    while (depth > 0) {
+      if (this.check('newline') || this.checkEof()) {
+        throw this.errAtCurrent(`corchete '[' sin cierre ']' en modificador '~${key}:'`);
+      }
+      const span = this.currentSpan();
+      const t = this.peekToken();
+      if (t.type === 'openBracket') {
+        depth++;
+        inner += '[';
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'closeBracket') {
+        depth--;
+        this.advance();
+        if (depth > 0) {
+          inner += ']';
+          lastEnd = span.offset + span.len;
+        }
+      } else if (t.type === 'identifier' || t.type === 'string') {
+        if (span.offset > lastEnd && inner.length > 0 && !inner.endsWith('[')) {
+          inner += ' ';
+        }
+        inner += t.value;
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'integer' || t.type === 'number') {
+        if (span.offset > lastEnd && inner.length > 0 && !inner.endsWith('[')) {
+          inner += ' ';
+        }
+        inner += String(t.value);
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'airDash') {
+        inner += '-'.repeat(t.count);
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'minus') {
+        inner += '-';
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'comma') {
+        inner += ',';
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'arrow') {
+        inner += '->';
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'plus') {
+        inner += '+';
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'slash') {
+        inner += '/';
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else if (t.type === 'colon') {
+        inner += ':';
+        this.advance();
+        lastEnd = span.offset + span.len;
+      } else {
+        throw this.errAtCurrent(
+          `token inesperado ${tokenKindName(t)} dentro de '[...]' en modificador '~${key}:'`
+        );
+      }
+    }
+
+    return `[${inner.trim()}]`;
+  }
+
+  private static applyModifiersToSection(
+    section: KokoUiSection,
+    mods: UiModifier[],
+    pushToSection: boolean
+  ): void {
+    for (const m of mods) {
+      const kl = m.key.toLowerCase();
+      const vibe = resolveVibeTokens(m.key);
+      if (vibe) {
+        section.vibe = vibe;
+      } else if (kl === 'aire' && m.numericValue !== undefined) {
+        const clamped = Math.max(0, Math.min(255, Math.trunc(m.numericValue)));
+        section.airScale = { kind: 'Explicit', value: clamped };
+      } else if (kl === 'alinear' && m.value !== undefined) {
+        const align = parseUiAlign(m.value);
+        if (align) section.align = align;
+      } else if (kl === 'tipo' && m.value !== undefined) {
+        const scale = parseUiTypographyScale(m.value);
+        if (scale) section.typographyScale = scale;
+      } else if (kl === 'grid' && m.value !== undefined) {
+        const grid = parseUiGridSpec(m.value);
+        if (grid) section.grid = grid;
+      } else if (kl === 'foco') {
+        section.focus = m.value ?? 'activo';
+      } else if (kl === 'activo') {
+        const parsedBool = m.value !== undefined ? parseUiBool(m.value) : undefined;
+        section.active = parsedBool !== undefined ? parsedBool : true;
+      } else if (kl === 'componente' && m.value !== undefined) {
+        section.componente = m.value;
+      }
+      if (pushToSection) {
+        section.modifiers.push({ ...m });
+      }
+    }
+  }
+
   // ---- Helpers de navegación ----
 
   private peekToken(): Token {
@@ -1366,8 +3470,14 @@ function isV2Kind(kind: StatementKind): boolean {
     case 'HeaderField':
     case 'Firma':
     case 'Manifiesto':
+    case 'Index':
+    case 'Historial':
+    case 'Seed':
+    case 'Telemetria':
+    case 'Recursos':
     case 'Composicion':
     case 'Modulos':
+    case 'ModuleCall':
     case 'Invariant':
     case 'Frequencies':
     case 'Topology':
@@ -1380,6 +3490,7 @@ function isV2Kind(kind: StatementKind): boolean {
     case 'Harmonics':
     case 'Residue':
     case 'Weights':
+    case 'UiSection':
       return true;
     default:
       return false;

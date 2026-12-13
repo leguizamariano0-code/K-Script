@@ -22,6 +22,17 @@ const EXPECTED_GALLERY_FILES = [
   'hello_3d.koko',
   'hello_composicion.koko',
   'hello_modules.koko',
+  'ayni_master_brand.koko',
+  'recursos.koko',
+  'merkle_tree.koko',
+  'banking_secure.koko',
+  'sandbox_test.koko',
+  'seeds_test.koko',
+  'telemetria_test.koko',
+  'ayni_hello_app.koko',
+  'ayni_reproductor.koko',
+  'ayni_galeria.koko',
+  'ayni_sinesthesia.koko',
   'master_brand.koko',
   'child_app.koko',
   'integration_demo.koko',
@@ -111,6 +122,85 @@ async function main() {
       const p = topo.get(key);
       return p && (p.kind === 'String' || p.kind === 'Identifier') ? p.value : undefined;
     };
+
+    const ayniSrc = fs.readFileSync(path.join(examplesDir, 'ayni_master_brand.koko'), 'utf8');
+    const ayniRes = (await evaluateKokoWasmWithMeta(ayniSrc)).evaluation;
+    assert.equal(ayniRes.manifiesto?.tipo, 'design-system');
+    assert.equal(getTopoStr(ayniRes.topology, 'Sistema'), 'Ayni');
+    assert.equal(getTopoStr(ayniRes.topology, 'Paleta'), '#af9aca');
+    assert.equal(ayniRes.uiTree?.sections.length, 2);
+
+    const recSrc = fs.readFileSync(path.join(examplesDir, 'recursos.koko'), 'utf8');
+    const recRes = (await evaluateKokoWasmWithMeta(recSrc)).evaluation;
+    assert.equal(recRes.recursos_declarados?.memoriaMax, '128MB');
+    assert.equal(recRes.recursos_declarados?.gpuMax, '64MB');
+    assert.equal(recRes.recursos_declarados?.cpuMax, '50%');
+
+    const merkleSrc = fs.readFileSync(path.join(examplesDir, 'merkle_tree.koko'), 'utf8');
+    const merkleRes = (await evaluateKokoWasmWithMeta(merkleSrc)).evaluation;
+    assert.equal(merkleRes.indice.modules.length, 3);
+    assert.equal(merkleRes.historial?.seeds.length, 3);
+    assert.equal(merkleRes.modulos?.length, 3);
+
+    const bankSrc = fs.readFileSync(path.join(examplesDir, 'banking_secure.koko'), 'utf8');
+    const bankRes = (await evaluateKokoWasmWithMeta(bankSrc)).evaluation;
+    assert.equal(bankRes.modulos?.length, 3);
+    assert.equal(bankRes.modulos?.[0]?.restringido, true);
+    assert.deepEqual(bankRes.modulos?.[0]?.capacidades, ['datos_receptor:read']);
+
+    const sandboxSrc = fs.readFileSync(path.join(examplesDir, 'sandbox_test.koko'), 'utf8');
+    const sandboxRes = (await evaluateKokoWasmWithMeta(sandboxSrc)).evaluation;
+    assert.equal(sandboxRes.modulos?.length, 3);
+    assert.equal(sandboxRes.modulos?.[0]?.estado, 'activo');
+    assert.equal(sandboxRes.modulos?.[1]?.estado, 'activo');
+    assert.equal(sandboxRes.modulos?.[2]?.estado, 'failed');
+
+    const seedsSrc = fs.readFileSync(path.join(examplesDir, 'seeds_test.koko'), 'utf8');
+    const seedsRes = (await evaluateKokoWasmWithMeta(seedsSrc)).evaluation;
+    assert.equal(seedsRes.indice.modules.length, 3);
+    assert.equal(seedsRes.historial?.seedEntries?.length, 2);
+    const koko0 = kScriptV2.createKokoFromSource(seedsSrc);
+    const koko1 = kScriptV2.aplicarSeed(koko0, seedsRes.historial!.seedEntries![0]);
+    const koko2 = kScriptV2.aplicarSeed(koko1, seedsRes.historial!.seedEntries![1]);
+    assert.equal(koko2.rootHash, seedsRes.historial!.seedEntries![1].after_root);
+
+    const telSrc = fs.readFileSync(path.join(examplesDir, 'telemetria_test.koko'), 'utf8');
+    const telRes = (await evaluateKokoWasmWithMeta(telSrc)).evaluation;
+    assert.ok(telRes.telemetria, 'telemetria_test.koko debe exponer telemetria');
+    assert.equal(telRes.telemetria.destinos.length, 2);
+    assert.equal(telRes.telemetria.datos_permitidos.length, 3);
+    assert.equal(telRes.telemetria.whitelist.length, 6);
+    assert.ok(
+      (telRes.historial_telemetria?.length ?? 0) >= 1 &&
+        telRes.historial_telemetria?.[0]?.permitido === true
+    );
+
+    const ayniAppSrc = fs.readFileSync(path.join(examplesDir, 'ayni_hello_app.koko'), 'utf8');
+    const ayniAppRes = (await evaluateKokoWasmWithMeta(ayniAppSrc)).evaluation;
+    assert.ok(ayniAppRes.uiTree, 'ayni_hello_app.koko debe exponer uiTree (Fase C.a)');
+    assert.equal(ayniAppRes.uiTree.sections.length, 1);
+    assert.equal(ayniAppRes.uiTree.sections[0].name, 'General');
+    assert.ok(ayniAppRes.uiTree.sections[0].windRose);
+    assert.equal(ayniAppRes.uiTree.theme?.essence, 'Amatista');
+
+    const repSrc = fs.readFileSync(path.join(examplesDir, 'ayni_reproductor.koko'), 'utf8');
+    const repRes = (await evaluateKokoWasmWithMeta(repSrc)).evaluation;
+    assert.ok(repRes.uiTree, 'ayni_reproductor.koko debe exponer uiTree (Fase C.b)');
+    assert.equal(repRes.uiTree.sections[0].componente, 'Reproductor');
+    assert.equal(repRes.uiTree.theme?.essence, 'Amatista');
+
+    const galSrc = fs.readFileSync(path.join(examplesDir, 'ayni_galeria.koko'), 'utf8');
+    const galRes = (await evaluateKokoWasmWithMeta(galSrc)).evaluation;
+    assert.ok(galRes.uiTree, 'ayni_galeria.koko debe exponer uiTree (Fase C.b)');
+    assert.equal(galRes.uiTree.sections[0].componente, 'Galeria');
+    assert.equal(galRes.uiTree.theme?.essence, 'Cósmica');
+
+    const synSrc = fs.readFileSync(path.join(examplesDir, 'ayni_sinesthesia.koko'), 'utf8');
+    const synRes = (await evaluateKokoWasmWithMeta(synSrc)).evaluation;
+    assert.ok(synRes.uiTree, 'ayni_sinesthesia.koko debe exponer uiTree (Fase C.c)');
+    assert.equal(synRes.uiTree.sections.length, 2);
+    assert.equal(synRes.uiTree.sections[0].componente, 'Reproductor');
+    assert.equal(synRes.uiTree.sections[1].componente, 'Chat');
 
     const masterSrc = fs.readFileSync(path.join(examplesDir, 'master_brand.koko'), 'utf8');
     const masterRes = kScriptV2.evaluate(kScriptV2.parse(masterSrc));

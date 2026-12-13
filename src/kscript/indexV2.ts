@@ -1,13 +1,8 @@
-// Módulo `indexV2`: Barrel del pipeline K-Script / .koko v2.0.
+// Módulo `indexV2`: Barrel del pipeline K-Script / .koko v2.0 & v3.0 (Ayni / E.1-E.5).
 // Se expone desde `src/kscript/index.ts` bajo el namespace `kScriptV2` para no
 // colisionar con los exports v1.1 (`Statement`, `KScriptProgram`, `CommandNode`, etc.).
-//
-// Uso:
-//   import { kScriptV2 } from './kscript';
-//   const rima = kScriptV2.parse(src);
-//   const result = kScriptV2.evaluate(rima);
 
-// ---- AST v2.0 (contrato de datos) ----
+// ---- AST v2.0 / v3.0 (contrato de datos) ----
 export type {
   Span,
   Spanned,
@@ -31,6 +26,18 @@ export type {
   Manifiesto,
   CapaItem,
   ModuloItem,
+  ModuleEntry,
+  IndexBlock,
+  SeedChange,
+  Seed,
+  HistorialBlock,
+  TelemetriaDestino,
+  DatoPermitido,
+  TelemetriaWhitelistEntry,
+  TelemetriaBlock,
+  TelemetriaLogEntry,
+  RecursosBlock,
+  ModuleCallExpr,
   TopologyItem,
   ReferenciaBlock,
   ReferenciaResult,
@@ -69,7 +76,65 @@ export {
   sniff3dMime,
   matchesMagicBytes,
   parseResiduoData,
+  computeModuleHash,
+  normalizeBlake3Hash,
+  normalizeBlake3Prefixed,
+  computeIndiceRoot,
+  parseMemoryBudgetBytes,
+  parseCpuPercent,
+  canonicalSeedPayload,
+  formatBytesHuman,
+  buildTelemetriaWhitelist,
 } from './ast';
+
+// ---- UI AST & Tokens Ayni (v3.0) ----
+export type {
+  WindRoseSlot,
+  AirScale,
+  UiModifier,
+  UiContentItem,
+  UiContent,
+  WindRoseLayout,
+  UiGlyphOrientation,
+  UiGlyphLayout,
+  KokoTheme,
+  ResponsiveMutation,
+  UiReference,
+  KokoUiSection,
+  KokoUiTree,
+} from './uiAst';
+
+export {
+  windRoseSlotSymbol,
+  airScaleFromDashes,
+  airScaleUnits,
+  createEmptyUiContent,
+  extractUiContentLabels,
+  extractUiContentAirDashes,
+  createEmptyWindRoseLayout,
+  getWindRoseSlot,
+  setWindRoseSlot,
+  ensureWindRoseSlotDeclared,
+  createEmptyUiSection,
+  buildUiTreeFromSections,
+} from './uiAst';
+
+export type {
+  VibeName,
+  VibeTokens,
+  UiAlign,
+  UiTypographyScale,
+  UiGridSpec,
+} from './uiTokens';
+
+export {
+  presetVibeTokens,
+  resolveVibeTokens,
+  parseUiAlign,
+  parseUiTypographyScale,
+  parseUiGridSpec,
+  parseUiBool,
+} from './uiTokens';
 
 // ---- Diccionario v2.0 ----
 export {
@@ -106,16 +171,23 @@ export {
 // ---- Parser v2.0 ----
 export { ParserV2, ParseError, parse, parse as parseV2 } from './parserV2';
 
-// ---- Evaluator v2.0 ----
+// ---- Evaluator v2.0 / v3.0 ----
 export type {
   Value,
   EvalErrorDetail,
   ExecutionContext,
   EvaluationResult,
   SnapshotRecord,
+  RuntimeCapabilities,
+  WorkerExecutionStats,
   EvaluateOptions,
   LayoutTree,
   CompressionStats,
+  NetworkTelemetryRequest,
+  TelemetryEnforcementOptions,
+  SeedErrorCode,
+  Koko,
+  CreateSeedOptions,
 } from './evaluatorV2';
 
 export {
@@ -123,13 +195,74 @@ export {
   EvalError,
   evaluate,
   evaluate as evaluateV2,
+  evaluateAsync,
   rollback,
   registerDesignSystem,
   getBuiltinDesignSystems,
   createContext,
   normalizeSolfeggio,
   valueKindName,
+  authorizeModuleAction,
+  normalizeTelemetryUrlBase,
+  telemetryDestinationMatches,
+  telemetryProtocolMatches,
+  telemetryValueInRange,
+  authorizeNetworkRequest,
+  SeedError,
+  createKokoFromSource,
+  createKokoFromRima,
+  verifySeedSignature,
+  aplicarSeed,
+  createSeed,
 } from './evaluatorV2';
+
+// ---- Telemetría / Interceptor de Red (E.5) ----
+export type {
+  NetworkApiKind,
+  TelemetryGuardOptions,
+  TelemetryGuardController,
+  StudioTelemetrySessionSnapshot,
+  ExtractedPayloadInfo,
+} from './networkInterceptor';
+
+export {
+  extractTelemetryPayloadInfo,
+  installTelemetryNetworkGuard,
+  withTelemetryNetworkGuard,
+  getStudioTelemetrySnapshot,
+  subscribeTelemetrySession,
+  recordStudioTelemetryEntry,
+  activateStudioTelemetrySession,
+  applyStudioTelemetryConsent,
+  revokeAllStudioTelemetryPermissions,
+  deactivateStudioTelemetryGuard,
+  getRecentTelemetryTraffic,
+  probeTelemetryRequestThroughGuard,
+} from './networkInterceptor';
+
+// ---- Web Workers Reales (E.3) ----
+export type {
+  WorkerStatus,
+  WorkerInitialState,
+  WorkerPartialEvaluation,
+  WorkerMessagePayload,
+  WorkerMessageResponse,
+  WorkerErrorReport,
+  SpawnWorkerOptions,
+  WorkerMetrics,
+} from './workerRuntime';
+
+export {
+  IsolatedWorkerCrashError,
+  runHeavyCpuWorkload,
+  compileWasmModule,
+  spawnModuleWorker,
+  sendToWorker,
+  killWorker,
+  killAllWorkers,
+  getWorkerMetrics,
+  getActiveWorkerIds,
+} from './workerRuntime';
 
 // ---- Bridge WASM (Rust korivm + fallback TS) ----
 export type {
@@ -143,4 +276,6 @@ export {
   evaluateKokoWasm,
   evaluateKokoWasmWithMeta,
   getWasmEngineStats,
+  getCompiledWasmModule,
+  hasV3WasmSupport,
 } from './wasmBridge';

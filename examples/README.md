@@ -1,4 +1,13 @@
-# Galería Pública de Ejemplos `.koko` (v2.0 / v3.0)
+# Galería Pública de Ejemplos `.koko` (v3.0)
+
+> *"La función se declara, la forma se hereda."*
+
+### Familia Kokomari
+- 🍃 **`.koko`**: Contenedores autónomos declarativos.
+- 🌿 **K-Script**: El lenguaje y compilador 8D determinista.
+- 🌱 **Ayni**: Sistema de diseño por intención y reciprocidad visual (`@k-script/ayni`).
+- 💧 **Kori AI**: Núcleo de computación neuromórfica y simulación biótica.
+- 😈 **Kokomari**: Motor evolutivo de enjambre y prueba de resiliencia del sistema.
 
 Esta carpeta contiene la colección oficial de archivos `.koko` de referencia para probar, inspeccionar y demostrar cada capacidad del motor **Kori Neural OS (`korivm` + `KScriptV2`)** y **K-Script Studio**.
 
@@ -15,7 +24,18 @@ Esta carpeta contiene la colección oficial de archivos `.koko` de referencia pa
 | `hello_3d.koko` | Modelo 3D real GLB (Cubo Cuántico Kori PBR) validado por Magic Bytes `glTF` | `MANIFIESTO (3d/glb)`, `TOPOLOGICOS`, `RESIDUO (model/gltf-binary)` | ~2.7 KB |
 | `hello_composicion.koko` | Suite gráfica multicapa combinando fondo PNG 2D (`Z[-1]`), cubo GLB 3D (`Z[0]`) y HUD (`Z[1]`, `screen`) | `MANIFIESTO (composicion)`, `COMPOSICION`, `CAPA` (Z-Index, `Modo`, `Opacidad`) | ~3.2 KB |
 | `hello_modules.koko` | Mini sistema operativo modular con **Lazy Loading** (`Lazy[true]`) y aislamiento **Sandbox** (`Sandbox[true]`) | `MANIFIESTO (modulos)`, `MODULOS`, `MODULO` (`image`, `3d`, `app`) | ~3.2 KB |
-| `master_brand.koko` | Sistema de Diseño Maestro con tokens visuales (`Paleta`, `Fuente`, `Boton_Pastilla`, `Fondo_Glass`) | `MANIFIESTO (design-system)`, `TOPOLOGICOS` exportables | ~880 B |
+| `ayni_master_brand.koko` | Sistema de Diseño Maestro **Ayni** (`@k-script/ayni`) con tokens de marca y bloques **Sintonía** (`Ui:`) | `MANIFIESTO (design-system)`, `TOPOLOGICOS`, `Ui:` (Rosa de los Vientos) | ~1.0 KB |
+| `recursos.koko` | Declaración explícita de presupuesto de recursos en Capa 0 (RAM, VRAM y CPU máxima) validada por el runtime | `MANIFIESTO`, `RECURSOS` (`Memoria_Max`, `GPU_Max`, `CPU_Max`), `Ui:` | ~820 B |
+| `merkle_tree.koko` | Índice Merkle DAG en Capa 0 (`INDICE:`) con hashes BLAKE3 verificables y linaje `HISTORIAL:` sobre 3 módulos | `MANIFIESTO`, `INDICE` (BLAKE3, `size`, `deps`), `HISTORIAL`, `MODULOS` | ~1.2 KB |
+| `banking_secure.koko` | Flujo bancario con seguridad basada en capacidades (`CAPACIDADES`, `PUEDE_LLAMAR`, `NO_PUEDE_LLAMAR`) | `MANIFIESTO`, `INDICE`, `MODULOS`, `CAPACIDADES`, `LLAMAR` | ~1.9 KB |
+| `sandbox_test.koko` | Aislamiento físico con **Web Workers reales** (`Sandbox[true]`): ejecución paralela sin bloqueo y supervivencia ante crashes | `MANIFIESTO`, `MODULOS`, `MODULO` (`Sandbox[false]`, `Sandbox[true]`, `worker:crash`) | ~900 B |
+| `seeds_test.koko` | Delta updates incrementales (**Fase E.4**) con 2 `SEED:` firmados **ML-DSA-44** y verificación de raíces Merkle BLAKE3 (`R0 -> R1 -> R2`) | `MANIFIESTO`, `INDICE`, `HISTORIAL`, `SEED` (`Target`, `Before_Root`, `After_Root`, `Cambio`, `Firma`), `MODULOS` | ~13 KB |
+| `telemetria_test.koko` | Telemetría declarativa (**Fase E.5**) con whitelist de destinos, tipos/rangos, datos prohibidos y consentimiento revocable | `MANIFIESTO`, `TELEMETRIA` (`PROPOSITO`, `DESTINOS`, `DATOS_PERMITIDOS`, `DATOS_PROHIBIDOS`, `FRECUENCIA`, `RETENCION`, `CONSENTIMIENTO`), `MODULOS`, `LLAMAR` | ~1.5 KB |
+| `ayni_hello_app.koko` | Aplicación **Ayni** con UI declarativa completa (**Fase C.a**), tema `~Amatista` y diseño de Rosa de los Vientos | `MANIFIESTO`, `Ui:` (Rosa de los Vientos, `~aire`, `~curva`, `~tipo`), `TOPOLOGICOS`, `RESONANCIA` | ~1.1 KB |
+| `ayni_reproductor.koko` | Aplicación **Ayni** con componente semántico **Reproductor de Audio** y tema `~Amatista` (**Fase C.b**) | `MANIFIESTO`, `Ui:Reproductor` (`~componente:Reproductor`, `~Amatista`), `TOPOLOGICOS` | ~850 B |
+| `ayni_galeria.koko` | Aplicación **Ayni** con componente semántico **Galería de Imágenes** y tema `~Cósmica` (**Fase C.b**) | `MANIFIESTO`, `Ui:Galeria` (`~componente:Galeria`, `~Cósmica`), `TOPOLOGICOS` | ~850 B |
+| `ayni_sinesthesia.koko` | Aplicación **Ayni** con **Sinestesia 8D → CSS** en tiempo real (**Fase C.c**), modulando temperatura, glitch, escala y ritmo | `MANIFIESTO`, `Ui:` (`~componente:Reproductor`, `~componente:Chat`), `RESONANCIA` (Estado 8D) | ~900 B |
+| `master_brand.koko` | Sistema de Diseño Maestro clásico (alias de compatibilidad para `child_app.koko`) | `MANIFIESTO (design-system)`, `TOPOLOGICOS` exportables | ~880 B |
 | `child_app.koko` | Aplicación hija que hereda selectivamente `Boton_Pastilla` desde `master_brand.koko` preservando su identidad local | `MANIFIESTO (app)`, `TOPOLOGICOS`, `REFERENCIA` (`Importar["Boton_Pastilla"]`) | ~702 B |
 | `integration_demo.koko` | Pipeline completo de 10 verbos K-Script v1.1 acoplado a invariantes constitucionales 8D | `INVARIANT`, `RESONANCIA`, Pipeline (`>>`) con 10 verbos | ~412 B |
 

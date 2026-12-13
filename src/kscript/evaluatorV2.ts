@@ -11,18 +11,38 @@ import type {
   FirmaBlock,
   CapaItem,
   ModuloItem,
+  ModuleCallExpr,
   Manifiesto,
+  IndexBlock,
+  HistorialBlock,
+  RecursosBlock,
   ReferenciaBlock,
   ReferenciaResult,
   SnapshotBlock,
   WeightsBlock,
   Vector8,
   LayoutSection,
+  Seed,
+  SeedChange,
+  TelemetriaBlock,
+  TelemetriaDestino,
+  DatoPermitido,
+  TelemetriaWhitelistEntry,
+  TelemetriaLogEntry,
 } from './ast';
 import {
+  buildTelemetriaWhitelist,
+  canonicalSeedPayload,
+  computeIndiceRoot,
+  computeModuleHash,
   decodeBase64,
   encodeBase64,
+  formatBytesHuman,
   matchesMagicBytes,
+  normalizeBlake3Hash,
+  normalizeBlake3Prefixed,
+  parseCpuPercent,
+  parseMemoryBudgetBytes,
   parseResiduoData,
   sniff3dMime,
   sniffAudioMime,
@@ -30,9 +50,22 @@ import {
   validateWeightsSum,
 } from './ast';
 import { KSCRIPT_VERBS } from './dictionary';
-import { MLDSA44Engine, Blake3 } from '../koko/crypto';
+import { MLDSA44Engine, Blake3, type MLDSAPrivateKey } from '../koko/crypto';
 import { ParserV2 } from './parserV2';
 import { decompressBytesGzipSync, isGzipCodificacion } from '../lib/kokoCompression';
+import {
+  buildUiTreeFromSections,
+  type KokoUiSection,
+  type KokoUiTree,
+} from './uiAst';
+import {
+  killWorker,
+  runHeavyCpuWorkload,
+  sendToWorker,
+  spawnModuleWorker,
+  type WorkerErrorReport,
+  type WorkerPartialEvaluation,
+} from './workerRuntime';
 
 // ============================================================================
 // VALORES
@@ -83,6 +116,16 @@ export type EvalErrorDetail =
   | { kind: 'InvalidCompression'; reason: string }
   | { kind: 'InvalidSignature'; reason: string }
   | { kind: 'ReferenceNotFound'; archivo: string }
+  | { kind: 'InsufficientResources'; required: string; available: string }
+  | { kind: 'IndexModuleNotFound'; name: string }
+  | { kind: 'IndexHashMismatch'; name: string; expected: string; actual: string }
+  | { kind: 'IndexDependencyNotFound'; module: string; dep: string }
+  | { kind: 'IndexCycleDetected'; module: string }
+  | { kind: 'CapabilityDenied'; module: string; capability: string }
+  | { kind: 'CallNotAllowed'; module: string; action: string }
+  | { kind: 'ExplicitlyForbidden'; module: string; action: string }
+  | { kind: 'TelemetryRequired'; modulo: string; action: string }
+  | { kind: 'TelemetryViolation'; modulo: string; dato: string; destino: string; motivo: string }
   | { kind: 'NotImplemented'; verb: string; subject: string }
   | { kind: 'UnknownVerb'; verb: string }
   | { kind: 'Other'; message: string };
@@ -109,6 +152,26 @@ function formatEvalError(d: EvalErrorDetail): string {
       return `Archivo adulterado o firma inválida (${d.reason})`;
     case 'ReferenceNotFound':
       return `referencia a Design System no encontrada: '${d.archivo}'`;
+    case 'InsufficientResources':
+      return `Recursos insuficientes: el archivo requiere ${d.required}, el dispositivo tiene ${d.available}`;
+    case 'IndexModuleNotFound':
+      return `módulo '${d.name}' declarado en INDICE no existe en el archivo`;
+    case 'IndexHashMismatch':
+      return `hash BLAKE3 de módulo '${d.name}' no coincide con INDICE (esperado ${d.expected}, obtenido ${d.actual})`;
+    case 'IndexDependencyNotFound':
+      return `dependencia '${d.dep}' del módulo '${d.module}' en INDICE no existe`;
+    case 'IndexCycleDetected':
+      return `ciclo detectado en grafo de dependencias INDICE en módulo '${d.module}'`;
+    case 'CapabilityDenied':
+      return `capacidad '${d.capability}' denegada para el módulo '${d.module}'`;
+    case 'CallNotAllowed':
+      return `llamada '${d.action}' no permitida para el módulo '${d.module}' (ausente en PUEDE_LLAMAR)`;
+    case 'ExplicitlyForbidden':
+      return `llamada '${d.action}' explícitamente prohibida para el módulo '${d.module}' (NO_PUEDE_LLAMAR)`;
+    case 'TelemetryRequired':
+      return `red bloqueada para módulo '${d.modulo}': el archivo no declara bloque TELEMETRIA para '${d.action}'`;
+    case 'TelemetryViolation':
+      return `violación de telemetría en '${d.modulo}': dato '${d.dato}' -> '${d.destino}' (${d.motivo})`;
     case 'NotImplemented':
       return `verbo '${d.verb}' sobre sujeto '${d.subject}' no implementado en MVP`;
     case 'UnknownVerb':
@@ -149,9 +212,19 @@ export interface SnapshotRecord {
   referencias: ReferenciaResult[];
 }
 
+export interface RuntimeCapabilities {
+  maxMemory?: string | number;
+  maxGpu?: string | number;
+  maxCpuPercent?: number;
+}
+
 export interface EvaluateOptions {
   expectedPublicKey?: Uint8Array;
   references?: Record<string, string>;
+  runtimeCapabilities?: RuntimeCapabilities;
+  wasmModule?: WebAssembly.Module | null;
+  useWorkers?: boolean;
+  onWorkerError?: (report: WorkerErrorReport) => void;
 }
 
 const DEFAULT_MASTER_BRAND_KOKO = `RIMA: MasterBrand_DesignSystem
@@ -167,6 +240,7 @@ PESOS: Topologicos[0.50] | Causales[0.00] | Resonancia[0.50] | Interferencia[0.0
 `;
 
 const CUSTOM_DESIGN_SYSTEM_REGISTRY = new Map<string, string>([
+  ['ayni_master_brand.koko', DEFAULT_MASTER_BRAND_KOKO],
   ['master_brand.koko', DEFAULT_MASTER_BRAND_KOKO],
   ['mi_marca.koko', DEFAULT_MASTER_BRAND_KOKO],
 ]);
@@ -194,9 +268,17 @@ export interface ExecutionContext {
   variables: Map<string, Value>;
   layout: LayoutSection[];
   layoutTrees: LayoutTree[];
+  uiSections: KokoUiSection[];
   manifiesto?: Manifiesto;
+  indice: IndexBlock;
+  historial?: HistorialBlock;
+  recursosDeclarados?: RecursosBlock;
+  runtimeCapabilities?: RuntimeCapabilities;
   composicion: CapaItem[];
   modulos: ModuloItem[];
+  moduleCalls: ModuleCallExpr[];
+  telemetria?: TelemetriaBlock;
+  historial_telemetria: TelemetriaLogEntry[];
   referencia?: ReferenciaResult;
   referencias: ReferenciaResult[];
   snapshots: SnapshotRecord[];
@@ -213,8 +295,17 @@ export interface ExecutionContext {
   residueBytes?: Uint8Array;
   residueDecodeFailed: boolean;
   compressionStats?: CompressionStats;
+  workerStats?: WorkerExecutionStats;
   lastResult: Value;
   history: string[];
+}
+
+export interface WorkerExecutionStats {
+  spawnedCount: number;
+  completedCount: number;
+  failedCount: number;
+  totalWallTimeMs: number;
+  parallelSpeedup?: boolean;
 }
 
 export interface CompressionStats {
@@ -235,9 +326,17 @@ export function createContext(): ExecutionContext {
     variables: new Map(),
     layout: [],
     layoutTrees: [],
+    uiSections: [],
     manifiesto: undefined,
+    indice: { modules: [] },
+    historial: undefined,
+    recursosDeclarados: undefined,
+    runtimeCapabilities: undefined,
     composicion: [],
     modulos: [],
+    moduleCalls: [],
+    telemetria: undefined,
+    historial_telemetria: [],
     referencia: undefined,
     referencias: [],
     snapshots: [],
@@ -254,6 +353,7 @@ export function createContext(): ExecutionContext {
     residueBytes: undefined,
     residueDecodeFailed: false,
     compressionStats: undefined,
+    workerStats: undefined,
     lastResult: { kind: 'Null' },
     history: [],
   };
@@ -271,10 +371,16 @@ export interface EvaluationResult {
   weights?: WeightsBlock;
   layout?: LayoutSection[];
   layoutTrees?: LayoutTree[];
+  uiTree?: KokoUiTree;
   manifiesto?: Manifiesto;
+  indice: IndexBlock;
+  historial?: HistorialBlock;
+  recursos_declarados?: RecursosBlock;
   composicion?: CapaItem[];
   capas?: CapaItem[];
   modulos?: ModuloItem[];
+  telemetria?: TelemetriaBlock;
+  historial_telemetria: TelemetriaLogEntry[];
   referencia?: ReferenciaResult;
   referencias?: ReferenciaResult[];
   snapshotCount?: number;
@@ -285,6 +391,7 @@ export interface EvaluationResult {
   residuo_audio?: string;
   residuo_3d?: string;
   compressionStats?: CompressionStats;
+  workerStats?: WorkerExecutionStats;
   lastValue: Value;
   history: string[];
 }
@@ -494,16 +601,45 @@ export class Evaluator {
     return Evaluator.contextToResult(ctx);
   }
 
+  public static async evaluateAsync(
+    rima: Rima,
+    pkOrOptions?: Uint8Array | EvaluateOptions
+  ): Promise<EvaluationResult> {
+    const options =
+      pkOrOptions && !(pkOrOptions instanceof Uint8Array) ? pkOrOptions : undefined;
+    const expectedPublicKey =
+      pkOrOptions instanceof Uint8Array ? pkOrOptions : options?.expectedPublicKey;
+
+    const ctx = Evaluator.prepareEvaluationContext(rima, pkOrOptions);
+    await Evaluator.executeActiveModulesAsync(rima, ctx, options);
+    Evaluator.finalizeEvaluationContext(rima, ctx, expectedPublicKey);
+    return Evaluator.contextToResult(ctx);
+  }
+
   public static evaluateToContext(
     rima: Rima,
     pkOrOptions?: Uint8Array | EvaluateOptions
   ): ExecutionContext {
     const expectedPublicKey =
       pkOrOptions instanceof Uint8Array ? pkOrOptions : pkOrOptions?.expectedPublicKey;
+    const ctx = Evaluator.prepareEvaluationContext(rima, pkOrOptions);
+    Evaluator.finalizeEvaluationContext(rima, ctx, expectedPublicKey);
+    return ctx;
+  }
+
+  private static prepareEvaluationContext(
+    rima: Rima,
+    pkOrOptions?: Uint8Array | EvaluateOptions
+  ): ExecutionContext {
     const extraRefs =
       pkOrOptions && !(pkOrOptions instanceof Uint8Array) ? pkOrOptions.references : undefined;
+    const runtimeCaps =
+      pkOrOptions && !(pkOrOptions instanceof Uint8Array)
+        ? pkOrOptions.runtimeCapabilities
+        : undefined;
 
     const ctx = createContext();
+    ctx.runtimeCapabilities = runtimeCaps;
     if (extraRefs) {
       for (const [k, v] of Object.entries(extraRefs)) {
         ctx.referencesRegistry.set(k, v);
@@ -514,12 +650,31 @@ export class Evaluator {
       }
     }
 
+    // Fase 0: leer INDICE primero (Merkle DAG) antes de procesar el resto
+    for (const stmt of rima.statements) {
+      if (stmt.node.kind === 'Index') {
+        ctx.indice.modules.push(...stmt.node.index.modules.map((m) => ({ ...m, deps: [...m.deps] })));
+        ctx.history.push(`indice: ${stmt.node.index.modules.length} módulos indexados`);
+      }
+    }
+
     // Fase 1: procesar statements declarativos y commands
     for (const stmt of rima.statements) {
       Evaluator.executeStatement(ctx, stmt);
     }
 
-    // Fase 2: validar invariantes constitucionales, Manifiesto <-> Residuo y FIRMA post-cuántica
+    return ctx;
+  }
+
+  private static finalizeEvaluationContext(
+    rima: Rima,
+    ctx: ExecutionContext,
+    expectedPublicKey?: Uint8Array
+  ): void {
+    // Fase 2: validar presupuestos RECURSOS, INDICE, capacidades, invariantes, Manifiesto <-> Residuo y FIRMA
+    Evaluator.validateRecursos(ctx);
+    Evaluator.validateIndice(ctx);
+    Evaluator.validateModuleCalls(ctx);
     Evaluator.validateInvariants(ctx);
     Evaluator.validateManifiesto(ctx);
     Evaluator.validateFirma(rima, ctx, expectedPublicKey);
@@ -540,8 +695,189 @@ export class Evaluator {
     if (poincareNorm >= POINCARE_LIMIT) {
       throw new EvalError({ kind: 'PoincareViolation', norm: poincareNorm });
     }
+  }
 
-    return ctx;
+  private static async executeActiveModulesAsync(
+    rima: Rima,
+    ctx: ExecutionContext,
+    options?: EvaluateOptions
+  ): Promise<void> {
+    const activeModules = ctx.modulos.filter((m) => !m.lazy);
+    if (activeModules.length === 0) return;
+
+    const useWorkers = options?.useWorkers !== false;
+    const wasmModule = options?.wasmModule ?? null;
+    const sandboxedModules = useWorkers ? activeModules.filter((m) => m.sandbox) : [];
+    const mainModules = activeModules.filter((m) => !m.sandbox || !useWorkers);
+
+    const nowFn = () =>
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+
+    let completedCount = 0;
+    let failedCount = 0;
+
+    // 1. Pre-instanciar todos los Workers aislados para módulos Sandbox[true]
+    const preparedWorkers = await Promise.all(
+      sandboxedModules.map(async (mod, idx) => {
+        const workerId = `${rima.name}:${mod.nombre}:${idx}`;
+        mod.executionTarget = 'worker';
+        mod.workerId = workerId;
+        try {
+          await spawnModuleWorker(
+            workerId,
+            wasmModule,
+            {
+              state: [...ctx.state] as Vector8,
+              ...(ctx.telemetria ? { telemetria: ctx.telemetria } : {}),
+            },
+            {
+              onError: options?.onWorkerError,
+            }
+          );
+          return { mod, idx, workerId, spawnError: null as string | null };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { mod, idx, workerId, spawnError: msg };
+        }
+      })
+    );
+
+    const tExecStart = nowFn();
+
+    // 2. Despachar EXEC_MODULE por postMessage (Transferable) en paralelo hacia los Workers
+    const workerTasks = preparedWorkers.map(async ({ mod, idx, workerId, spawnError }) => {
+      if (spawnError !== null) {
+        mod.estado = 'failed';
+        mod.activo = false;
+        mod.error = spawnError;
+        failedCount += 1;
+        ctx.topology.set(`worker_${mod.nombre}_status`, { kind: 'String', value: 'failed' });
+        ctx.history.push(`worker[${mod.nombre}]: fallo aislado (${spawnError})`);
+        return;
+      }
+
+      try {
+        const encoder = new TextEncoder();
+        const nameBytes = encoder.encode(mod.nombre).slice(0, 14);
+        const payloadBytes = new Uint8Array(2 + nameBytes.length);
+        payloadBytes[0] = (idx + 1) & 0xff;
+        payloadBytes[1] = mod.z & 0xff;
+        payloadBytes.set(nameBytes, 2);
+
+        const response = await sendToWorker(workerId, {
+          type: 'EXEC_MODULE',
+          module: mod,
+          state: [...ctx.state] as Vector8,
+          ...(ctx.telemetria ? { telemetria: ctx.telemetria } : {}),
+          payloadBuffer: payloadBytes.buffer,
+        });
+
+        const partial: WorkerPartialEvaluation | undefined = response.partial;
+        mod.estado = 'activo';
+        mod.activo = true;
+        mod.executionTarget = 'worker';
+        mod.workerId = workerId;
+        mod.durationMs = partial?.durationMs;
+        delete mod.error;
+
+        if (partial) {
+          for (const [key, val] of partial.topologyEntries ?? []) {
+            if (typeof val === 'number') {
+              ctx.topology.set(
+                key,
+                Number.isInteger(val) ? { kind: 'Integer', value: val } : { kind: 'Number', value: val }
+              );
+            } else if (val !== undefined) {
+              ctx.topology.set(key, { kind: 'String', value: String(val) });
+            }
+          }
+          for (const [key, val] of partial.variables ?? []) {
+            if (typeof val === 'number') {
+              ctx.variables.set(
+                key,
+                Number.isInteger(val) ? { kind: 'Integer', value: val } : { kind: 'Number', value: val }
+              );
+            } else if (val !== undefined) {
+              ctx.variables.set(key, { kind: 'String', value: String(val) });
+            }
+          }
+          if (partial.telemetriaEvents && partial.telemetriaEvents.length > 0) {
+            ctx.historial_telemetria.push(...partial.telemetriaEvents);
+          }
+          for (const line of partial.history) {
+            ctx.history.push(line);
+          }
+        }
+        completedCount += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        mod.estado = 'failed';
+        mod.activo = false;
+        mod.executionTarget = 'worker';
+        mod.workerId = workerId;
+        mod.error = msg;
+        failedCount += 1;
+        ctx.topology.set(`worker_${mod.nombre}_status`, { kind: 'String', value: 'failed' });
+        ctx.history.push(`worker[${mod.nombre}]: fallo aislado (${msg})`);
+      } finally {
+        await killWorker(workerId);
+      }
+    });
+
+    // Asegurar que los mensajes EXEC_MODULE se envíen a los Worker threads antes de trabajo CPU en el hilo principal
+    if (preparedWorkers.length > 0) {
+      await Promise.resolve();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+
+    // 3. Ejecutar módulos no-sandbox (Sandbox[false]) en el hilo principal en paralelo con los Workers
+    for (const mod of mainModules) {
+      mod.executionTarget = 'main';
+      if (/heavy\s*:|compute\s*:/i.test(mod.recurso)) {
+        const work = runHeavyCpuWorkload(mod.recurso);
+        mod.durationMs = work.durationMs;
+        mod.estado = 'activo';
+        mod.activo = true;
+        ctx.topology.set(`main_${mod.nombre}_status`, { kind: 'String', value: 'completed' });
+        ctx.topology.set(`main_${mod.nombre}_duration_ms`, {
+          kind: 'Number',
+          value: work.durationMs,
+        });
+        ctx.variables.set(`module_${mod.nombre}_checksum`, {
+          kind: 'Number',
+          value: work.checksum,
+        });
+        ctx.history.push(
+          `main[${mod.nombre}]: heavy work completado (${work.iterations} iters, ${work.durationMs}ms)`
+        );
+      } else {
+        mod.estado = 'activo';
+        mod.activo = true;
+        ctx.history.push(`main[${mod.nombre}]: módulo ejecutado en hilo principal`);
+      }
+    }
+
+    await Promise.all(workerTasks);
+
+    const totalWallTimeMs = Number((nowFn() - tExecStart).toFixed(3));
+    const mainHeavyMs = mainModules.reduce((acc, m) => acc + (m.durationMs ?? 0), 0);
+    const workerHeavyMs = sandboxedModules
+      .filter((m) => m.estado === 'activo')
+      .reduce((acc, m) => acc + (m.durationMs ?? 0), 0);
+    const parallelSpeedup =
+      mainHeavyMs > 20 && workerHeavyMs > 20
+        ? totalWallTimeMs < (mainHeavyMs + workerHeavyMs) * 0.85
+        : undefined;
+
+    ctx.workerStats = {
+      spawnedCount: sandboxedModules.length,
+      completedCount,
+      failedCount,
+      totalWallTimeMs,
+      ...(parallelSpeedup !== undefined ? { parallelSpeedup } : {}),
+    };
   }
 
   public static contextToResult(ctx: ExecutionContext): EvaluationResult {
@@ -556,11 +892,36 @@ export class Evaluator {
       weights: ctx.weights,
       ...(ctx.layout.length > 0 ? { layout: ctx.layout } : {}),
       ...(ctx.layoutTrees.length > 0 ? { layoutTrees: ctx.layoutTrees } : {}),
+      ...(ctx.uiSections.length > 0
+        ? { uiTree: buildUiTreeFromSections(ctx.uiSections) }
+        : {}),
       ...(ctx.manifiesto ? { manifiesto: ctx.manifiesto } : {}),
+      indice: {
+        modules: ctx.indice.modules.map((m) => ({
+          ...m,
+          deps: [...m.deps],
+          capacidades: [...m.capacidades],
+          puede_llamar: [...m.puede_llamar],
+          no_puede_llamar: [...m.no_puede_llamar],
+        })),
+      },
+      ...(ctx.historial
+        ? {
+            historial: {
+              seeds: [...ctx.historial.seeds],
+              ...(ctx.historial.seedEntries && ctx.historial.seedEntries.length > 0
+                ? { seedEntries: ctx.historial.seedEntries.map(cloneSeed) }
+                : {}),
+            },
+          }
+        : {}),
+      ...(ctx.recursosDeclarados ? { recursos_declarados: ctx.recursosDeclarados } : {}),
       ...(ctx.composicion.length > 0
         ? { composicion: ctx.composicion, capas: ctx.composicion }
         : {}),
       ...(ctx.modulos.length > 0 ? { modulos: ctx.modulos } : {}),
+      ...(ctx.telemetria ? { telemetria: cloneTelemetriaBlock(ctx.telemetria) } : {}),
+      historial_telemetria: ctx.historial_telemetria.map((e) => ({ ...e })),
       ...(ctx.referencia ? { referencia: cloneReferenciaResult(ctx.referencia) } : {}),
       ...(ctx.referencias.length > 0
         ? { referencias: ctx.referencias.map(cloneReferenciaResult) }
@@ -573,6 +934,7 @@ export class Evaluator {
       ...(ctx.residuoAudio ? { residuo_audio: ctx.residuoAudio } : {}),
       ...(ctx.residuo3d ? { residuo_3d: ctx.residuo3d } : {}),
       ...(ctx.compressionStats ? { compressionStats: ctx.compressionStats } : {}),
+      ...(ctx.workerStats ? { workerStats: ctx.workerStats } : {}),
       lastValue: ctx.lastResult,
       history: [...ctx.history],
     };
@@ -592,6 +954,21 @@ export class Evaluator {
       `rollback: estado 8D y ${ctx.topology.size} topológicos restaurados${snap.label ? ` desde '${snap.label}'` : ''}`
     );
     return true;
+  }
+
+  public static authorizeModuleAction(
+    target: { modulos?: readonly ModuloItem[]; indice: IndexBlock },
+    moduleName: string,
+    action: string,
+    requiredCapability?: string
+  ): void {
+    authorizeModulePolicy(
+      target.modulos ?? [],
+      target.indice,
+      moduleName,
+      requiredCapability,
+      action
+    );
   }
 
   // ---- Dispatcher ----
@@ -646,6 +1023,65 @@ export class Evaluator {
         return;
       }
 
+      case 'Index':
+        // Ya indexado en Fase 0 antes de ejecutar los statements.
+        return;
+
+      case 'Historial': {
+        const existingSeeds = ctx.historial?.seeds ?? [];
+        const existingEntries = ctx.historial?.seedEntries ?? [];
+        const nextEntries = [
+          ...existingEntries,
+          ...(node.historial.seedEntries ?? []).map(cloneSeed),
+        ];
+        ctx.historial = {
+          seeds: [...existingSeeds, ...node.historial.seeds],
+          ...(nextEntries.length > 0 ? { seedEntries: nextEntries } : {}),
+        };
+        ctx.history.push(
+          `historial: ${node.historial.seeds.length} seeds (${nextEntries.length} detallados)`
+        );
+        return;
+      }
+
+      case 'Seed': {
+        const seed = cloneSeed(node.seed);
+        const existingSeeds = ctx.historial?.seeds ?? [];
+        const existingEntries = ctx.historial?.seedEntries ?? [];
+        const label = seed.id && seed.id.length > 0 ? seed.id : seed.after_root;
+        const nextSeeds =
+          label && !existingSeeds.includes(label) ? [...existingSeeds, label] : [...existingSeeds];
+        ctx.historial = {
+          seeds: nextSeeds,
+          seedEntries: [...existingEntries, seed],
+        };
+        ctx.history.push(`seed: ${label || 'sin-id'} (${seed.changes.length} cambios)`);
+        return;
+      }
+
+      case 'Recursos': {
+        const r = node.recursos;
+        ctx.recursosDeclarados = {
+          ...(ctx.recursosDeclarados ?? {}),
+          ...(r.memoriaMax !== undefined ? { memoriaMax: r.memoriaMax } : {}),
+          ...(r.gpuMax !== undefined ? { gpuMax: r.gpuMax } : {}),
+          ...(r.cpuMax !== undefined ? { cpuMax: r.cpuMax } : {}),
+        };
+        if (r.memoriaMax !== undefined) {
+          ctx.variables.set('recursos_memoria_max', { kind: 'String', value: r.memoriaMax });
+        }
+        if (r.gpuMax !== undefined) {
+          ctx.variables.set('recursos_gpu_max', { kind: 'String', value: r.gpuMax });
+        }
+        if (r.cpuMax !== undefined) {
+          ctx.variables.set('recursos_cpu_max', { kind: 'String', value: r.cpuMax });
+        }
+        ctx.history.push(
+          `recursos: mem=${r.memoriaMax ?? 'none'}, gpu=${r.gpuMax ?? 'none'}, cpu=${r.cpuMax ?? 'none'}`
+        );
+        return;
+      }
+
       case 'Composicion':
         ctx.composicion.push(...node.capas);
         ctx.composicion.sort((a, b) => a.z - b.z);
@@ -653,11 +1089,23 @@ export class Evaluator {
         return;
 
       case 'Modulos': {
-        const initialized: ModuloItem[] = node.modulos.map((m) => ({
-          ...m,
-          activo: !m.lazy,
-          estado: m.lazy ? 'dormido_lazy' : 'activo',
-        }));
+        const initialized: ModuloItem[] = node.modulos.map((m) => {
+          const entry = ctx.indice.modules.find((e) => e.name === m.nombre);
+          const capacidades = mergeUniqueStrings(m.capacidades, entry?.capacidades);
+          const puede_llamar = mergeUniqueStrings(m.puede_llamar, entry?.puede_llamar);
+          const no_puede_llamar = mergeUniqueStrings(m.no_puede_llamar, entry?.no_puede_llamar);
+          const restringido =
+            capacidades.length > 0 || puede_llamar.length > 0 || no_puede_llamar.length > 0;
+          return {
+            ...m,
+            capacidades,
+            puede_llamar,
+            no_puede_llamar,
+            restringido,
+            activo: !m.lazy,
+            estado: m.lazy ? 'dormido_lazy' : 'activo',
+          };
+        });
         ctx.modulos.push(...initialized);
         ctx.modulos.sort((a, b) => a.z - b.z);
         const activeCount = ctx.modulos.filter((m) => m.activo).length;
@@ -665,6 +1113,71 @@ export class Evaluator {
         const sandboxCount = ctx.modulos.filter((m) => m.sandbox).length;
         ctx.history.push(
           `modulos: ${ctx.modulos.length} módulos (${activeCount} activos, ${lazyCount} lazy, ${sandboxCount} sandbox)`
+        );
+        return;
+      }
+
+      case 'Telemetria': {
+        const t = node.telemetria;
+        const current: TelemetriaBlock = ctx.telemetria ?? {
+          proposito: '',
+          destinos: [],
+          datos_permitidos: [],
+          datos_prohibidos: [],
+          frecuencia: '',
+          retencion: '',
+          consentimiento: '',
+          whitelist: [],
+        };
+        if (t.proposito.trim()) current.proposito = t.proposito;
+        if (t.frecuencia.trim()) current.frecuencia = t.frecuencia;
+        if (t.retencion.trim()) current.retencion = t.retencion;
+        if (t.consentimiento.trim()) current.consentimiento = t.consentimiento;
+        for (const dest of t.destinos) {
+          if (
+            !current.destinos.some(
+              (d) => d.url === dest.url && d.protocolo === dest.protocolo
+            )
+          ) {
+            current.destinos.push({ ...dest });
+          }
+        }
+        for (const dato of t.datos_permitidos) {
+          if (
+            !current.datos_permitidos.some(
+              (d) => d.nombre.toLowerCase() === dato.nombre.toLowerCase()
+            )
+          ) {
+            current.datos_permitidos.push({ ...dato });
+          }
+        }
+        current.datos_prohibidos = mergeUniqueStrings(
+          current.datos_prohibidos,
+          t.datos_prohibidos
+        );
+        current.whitelist = buildTelemetriaWhitelist(
+          current.destinos,
+          current.datos_permitidos,
+          current.datos_prohibidos
+        );
+        ctx.telemetria = current;
+        if (current.proposito) {
+          ctx.variables.set('telemetria_proposito', { kind: 'String', value: current.proposito });
+        }
+        if (current.frecuencia) {
+          ctx.variables.set('telemetria_frecuencia', { kind: 'String', value: current.frecuencia });
+        }
+        if (current.retencion) {
+          ctx.variables.set('telemetria_retencion', { kind: 'String', value: current.retencion });
+        }
+        if (current.consentimiento) {
+          ctx.variables.set('telemetria_consentimiento', {
+            kind: 'String',
+            value: current.consentimiento,
+          });
+        }
+        ctx.history.push(
+          `telemetria: ${current.destinos.length} destinos, ${current.datos_permitidos.length} datos permitidos, ${current.whitelist.length} whitelist`
         );
         return;
       }
@@ -1149,6 +1662,17 @@ export class Evaluator {
         ctx.history.push(`layout map ejecutado: [${summary}]`);
         return;
       }
+
+      case 'UiSection':
+        ctx.uiSections.push(node.section);
+        ctx.history.push(
+          `ui section '${node.section.name}': ${node.section.windRose.declaredSlots.length} slots`
+        );
+        return;
+
+      case 'ModuleCall':
+        ctx.moduleCalls.push(node.call);
+        return;
 
       case 'Comment':
         return;
@@ -1821,6 +2345,138 @@ export class Evaluator {
     }
   }
 
+  private static validateRecursos(ctx: ExecutionContext): void {
+    const res = ctx.recursosDeclarados;
+    const caps = ctx.runtimeCapabilities;
+    if (!res || !caps) return;
+
+    if (res.memoriaMax !== undefined && caps.maxMemory !== undefined) {
+      const reqBytes = parseMemoryBudgetBytes(res.memoriaMax);
+      const avail = resolveMemoryCapability(caps.maxMemory);
+      if (reqBytes !== null && avail !== null && reqBytes > avail.bytes) {
+        throw new EvalError({
+          kind: 'InsufficientResources',
+          required: res.memoriaMax,
+          available: avail.label,
+        });
+      }
+    }
+
+    if (res.gpuMax !== undefined && caps.maxGpu !== undefined) {
+      const reqBytes = parseMemoryBudgetBytes(res.gpuMax);
+      const avail = resolveMemoryCapability(caps.maxGpu);
+      if (reqBytes !== null && avail !== null && reqBytes > avail.bytes) {
+        throw new EvalError({
+          kind: 'InsufficientResources',
+          required: res.gpuMax,
+          available: avail.label,
+        });
+      }
+    }
+
+    if (res.cpuMax !== undefined && caps.maxCpuPercent !== undefined) {
+      const reqPct = parseCpuPercent(res.cpuMax);
+      if (reqPct !== null && reqPct > caps.maxCpuPercent) {
+        throw new EvalError({
+          kind: 'InsufficientResources',
+          required: res.cpuMax,
+          available: `${caps.maxCpuPercent}%`,
+        });
+      }
+    }
+  }
+
+  private static validateIndice(ctx: ExecutionContext): void {
+    if (ctx.indice.modules.length === 0) return;
+
+    const modMap = new Map<string, ModuloItem>();
+    for (const m of ctx.modulos) {
+      modMap.set(m.nombre, m);
+    }
+
+    const indexNames = new Set<string>();
+    const depsMap = new Map<string, string[]>();
+    for (const entry of ctx.indice.modules) {
+      indexNames.add(entry.name);
+      depsMap.set(entry.name, entry.deps);
+    }
+
+    for (const entry of ctx.indice.modules) {
+      const mod = modMap.get(entry.name);
+      if (!mod) {
+        throw new EvalError({
+          kind: 'IndexModuleNotFound',
+          name: entry.name,
+        });
+      }
+
+      const actual = mod.hash ?? computeModuleHash(mod.recurso);
+      const expectedNorm = normalizeBlake3Hash(entry.hash);
+      const actualNorm = normalizeBlake3Hash(actual);
+      if (!expectedNorm || expectedNorm !== actualNorm) {
+        throw new EvalError({
+          kind: 'IndexHashMismatch',
+          name: entry.name,
+          expected: entry.hash,
+          actual,
+        });
+      }
+
+      for (const dep of entry.deps) {
+        if (!indexNames.has(dep) && !modMap.has(dep)) {
+          throw new EvalError({
+            kind: 'IndexDependencyNotFound',
+            module: entry.name,
+            dep,
+          });
+        }
+      }
+    }
+
+    // 3-color DFS cycle detection: 0 = unvisited, 1 = visiting, 2 = visited
+    const state = new Map<string, number>();
+    const visit = (node: string): void => {
+      const st = state.get(node) ?? 0;
+      if (st === 1) {
+        throw new EvalError({ kind: 'IndexCycleDetected', module: node });
+      }
+      if (st === 2) return;
+      state.set(node, 1);
+      for (const dep of depsMap.get(node) ?? []) {
+        visit(dep);
+      }
+      state.set(node, 2);
+    };
+
+    for (const entry of ctx.indice.modules) {
+      visit(entry.name);
+    }
+  }
+
+  private static validateModuleCalls(ctx: ExecutionContext): void {
+    for (const call of ctx.moduleCalls) {
+      Evaluator.authorizeModuleAction(ctx, call.module, call.action, call.requiredCapability);
+      if (isNetworkModuleAction(call.action)) {
+        const target = parseNetworkCallTarget(
+          call.action,
+          call.requiredCapability,
+          ctx.telemetria
+        );
+        authorizeNetworkRequest(
+          ctx.telemetria,
+          {
+            modulo: call.module,
+            dato: target.dato,
+            destino: target.destino,
+            protocolo: target.protocolo,
+          },
+          ctx.historial_telemetria
+        );
+      }
+      ctx.history.push(`llamar: ${call.module} -> ${call.action} autorizado`);
+    }
+  }
+
   private static validateFirma(
     rima: Rima,
     ctx: ExecutionContext,
@@ -1945,6 +2601,103 @@ export class Evaluator {
   }
 }
 
+function resolveMemoryCapability(
+  spec: string | number
+): { bytes: number; label: string } | null {
+  if (typeof spec === 'number') {
+    if (!Number.isFinite(spec) || spec < 0) return null;
+    return { bytes: Math.round(spec), label: formatBytesHuman(spec) };
+  }
+  const bytes = parseMemoryBudgetBytes(spec);
+  if (bytes === null) return null;
+  return { bytes, label: spec.trim() };
+}
+
+function mergeUniqueStrings(base: readonly string[] | undefined, extra: readonly string[] | undefined): string[] {
+  const out: string[] = [];
+  for (const val of base ?? []) {
+    if (!out.includes(val)) out.push(val);
+  }
+  for (const val of extra ?? []) {
+    if (!out.includes(val)) out.push(val);
+  }
+  return out;
+}
+
+function capabilityActionMatches(pattern: string, action: string): boolean {
+  const p = pattern.trim();
+  const a = action.trim();
+  if (!p || !a) return false;
+  if (p === '*' || p === a) return true;
+  if (p.endsWith('.*')) {
+    const prefix = p.slice(0, -2);
+    return a === prefix || a.startsWith(`${prefix}.`);
+  }
+  return !p.includes('.') && a.startsWith(`${p}.`);
+}
+
+function capabilityMatches(declared: string, required: string): boolean {
+  const d = declared.trim();
+  const r = required.trim();
+  if (!d || !r) return false;
+  if (d === '*' || d === r) return true;
+  if (d.endsWith(':*')) {
+    const scope = d.slice(0, -2);
+    return r === scope || r.startsWith(`${scope}:`);
+  }
+  return false;
+}
+
+function authorizeModulePolicy(
+  modulos: readonly ModuloItem[],
+  indice: IndexBlock,
+  moduleName: string,
+  requiredCapability: string | undefined,
+  action: string
+): void {
+  const mod = modulos.find((m) => m.nombre === moduleName);
+  const entry = indice.modules.find((e) => e.name === moduleName);
+
+  const capacidades = mergeUniqueStrings(mod?.capacidades, entry?.capacidades);
+  const puedeLlamar = mergeUniqueStrings(mod?.puede_llamar, entry?.puede_llamar);
+  const noPuedeLlamar = mergeUniqueStrings(mod?.no_puede_llamar, entry?.no_puede_llamar);
+  const restringido =
+    Boolean(mod?.restringido) ||
+    capacidades.length > 0 ||
+    puedeLlamar.length > 0 ||
+    noPuedeLlamar.length > 0;
+
+  if (!restringido) {
+    return;
+  }
+
+  const actionTrimmed = action.trim();
+  if (actionTrimmed && noPuedeLlamar.some((p) => capabilityActionMatches(p, actionTrimmed))) {
+    throw new EvalError({
+      kind: 'ExplicitlyForbidden',
+      module: moduleName,
+      action: actionTrimmed,
+    });
+  }
+
+  const capTrimmed = requiredCapability?.trim();
+  if (capTrimmed && !capacidades.some((d) => capabilityMatches(d, capTrimmed))) {
+    throw new EvalError({
+      kind: 'CapabilityDenied',
+      module: moduleName,
+      capability: capTrimmed,
+    });
+  }
+
+  if (actionTrimmed && !puedeLlamar.some((p) => capabilityActionMatches(p, actionTrimmed))) {
+    throw new EvalError({
+      kind: 'CallNotAllowed',
+      module: moduleName,
+      action: actionTrimmed,
+    });
+  }
+}
+
 function invariantValue(ctx: ExecutionContext, inv: InvariantExpr): number | null {
   switch (inv.subject.toLowerCase()) {
     case 'etica':
@@ -1980,6 +2733,910 @@ export function evaluate(
   return Evaluator.evaluate(rima, pkOrOptions);
 }
 
+export async function evaluateAsync(
+  rima: Rima,
+  pkOrOptions?: Uint8Array | EvaluateOptions
+): Promise<EvaluationResult> {
+  return Evaluator.evaluateAsync(rima, pkOrOptions);
+}
+
 export function rollback(ctx: ExecutionContext): boolean {
   return Evaluator.rollback(ctx);
+}
+
+export function authorizeModuleAction(
+  target: { modulos?: readonly ModuloItem[]; indice: IndexBlock },
+  moduleName: string,
+  action: string,
+  requiredCapability?: string
+): void {
+  Evaluator.authorizeModuleAction(target, moduleName, action, requiredCapability);
+}
+
+// ============================================================================
+// FASE E.5: TELEMETRÍA DECLARATIVA (WHITELIST, RANGOS Y CONSENTIMIENTO)
+// ============================================================================
+
+export interface NetworkTelemetryRequest {
+  modulo?: string;
+  dato?: string;
+  datos?: string[];
+  valoresNumericos?: Record<string, number>;
+  valorNum?: number;
+  destino: string;
+  protocolo?: string;
+}
+
+export interface TelemetryEnforcementOptions {
+  consentMap?: Readonly<Record<string, boolean>>;
+  revokedAll?: boolean;
+  onLog?: (entry: TelemetriaLogEntry) => void;
+}
+
+let telemetryLogCounter = 0;
+
+function createTelemetriaLogEntry(
+  modulo: string,
+  dato: string,
+  destino: string,
+  protocolo: string,
+  permitido: boolean,
+  motivo: string
+): TelemetriaLogEntry {
+  telemetryLogCounter += 1;
+  return {
+    id: `tel_${Date.now()}_${telemetryLogCounter}`,
+    timestamp: Date.now(),
+    modulo,
+    dato,
+    destino,
+    protocolo,
+    permitido,
+    motivo,
+  };
+}
+
+function cloneTelemetriaBlock(t: TelemetriaBlock): TelemetriaBlock {
+  return {
+    proposito: t.proposito,
+    destinos: t.destinos.map((d) => ({ ...d })),
+    datos_permitidos: t.datos_permitidos.map((d) => ({ ...d })),
+    datos_prohibidos: [...t.datos_prohibidos],
+    frecuencia: t.frecuencia,
+    retencion: t.retencion,
+    consentimiento: t.consentimiento,
+    whitelist: t.whitelist.map((w) => ({ ...w })),
+  };
+}
+
+function isNetworkModuleAction(action: string): boolean {
+  const lower = action.trim().toLowerCase();
+  return (
+    lower.startsWith('red.') ||
+    lower.startsWith('net.') ||
+    lower.startsWith('network.') ||
+    lower.startsWith('telemetria.') ||
+    lower.startsWith('http.') ||
+    lower.startsWith('https.') ||
+    lower.startsWith('ws.') ||
+    lower.startsWith('wss.') ||
+    lower === 'fetch' ||
+    lower === 'xhr' ||
+    lower === 'xmlhttprequest' ||
+    lower === 'websocket' ||
+    lower === 'sendbeacon' ||
+    lower === 'webtransport' ||
+    lower === 'eventsource'
+  );
+}
+
+function parseNetworkCallTarget(
+  action: string,
+  requiredCapability?: string,
+  telemetria?: TelemetriaBlock
+): { dato: string; destino: string; protocolo: string } {
+  let dato = '';
+  if (requiredCapability) {
+    const idx = requiredCapability.indexOf(':');
+    if (idx !== -1) {
+      const rhs = requiredCapability.slice(idx + 1).trim();
+      if (rhs && rhs !== 'write' && rhs !== 'read' && rhs !== 'send') {
+        dato = rhs;
+      }
+    }
+  }
+  if (!dato && telemetria && telemetria.datos_permitidos.length > 0) {
+    dato = telemetria.datos_permitidos[0].nombre;
+  }
+  if (!dato) {
+    dato = action.trim();
+  }
+  const firstDest = telemetria?.destinos[0];
+  return {
+    dato,
+    destino: firstDest?.url ?? action.trim(),
+    protocolo: firstDest?.protocolo ?? 'HTTPS',
+  };
+}
+
+export function normalizeTelemetryUrlBase(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  return trimmed.split(/[?#]/)[0]?.toLowerCase() ?? '';
+}
+
+function extractUrlHost(raw: string): string | null {
+  const lower = raw.trim().toLowerCase();
+  const schemeIdx = lower.indexOf('://');
+  const afterScheme = schemeIdx !== -1 ? lower.slice(schemeIdx + 3) : lower;
+  const authority = afterScheme.split(/[/?#]/)[0];
+  return authority ? authority : null;
+}
+
+export function telemetryDestinationMatches(declaredUrl: string, requestedUrl: string): boolean {
+  const dec = normalizeTelemetryUrlBase(declaredUrl);
+  const req = normalizeTelemetryUrlBase(requestedUrl);
+  if (!dec || !req) return false;
+  if (dec === '*' || dec === req) return true;
+  if (req.startsWith(`${dec}/`)) return true;
+  const decHost = extractUrlHost(dec);
+  const reqHost = extractUrlHost(req);
+  if (decHost && reqHost && decHost === reqHost && !dec.includes('/')) {
+    return true;
+  }
+  return false;
+}
+
+export function telemetryProtocolMatches(
+  declaredProto: string,
+  requestedProto: string,
+  url: string
+): boolean {
+  const dec = declaredProto.trim().toUpperCase();
+  const req = requestedProto.trim().toUpperCase();
+  if (!dec || dec === '*') return true;
+
+  let effectiveReq = req;
+  if (!effectiveReq) {
+    const lowerUrl = url.trim().toLowerCase();
+    if (lowerUrl.startsWith('wss://')) effectiveReq = 'WSS';
+    else if (lowerUrl.startsWith('ws://')) effectiveReq = 'WS';
+    else if (lowerUrl.startsWith('https://')) effectiveReq = 'HTTPS';
+    else if (lowerUrl.startsWith('http://')) effectiveReq = 'HTTP';
+    else effectiveReq = dec;
+  }
+
+  if (dec === effectiveReq) return true;
+  switch (dec) {
+    case 'HTTPS':
+    case 'FETCH':
+    case 'XHR':
+    case 'BEACON':
+    case 'EVENTSOURCE':
+      return (
+        effectiveReq === 'HTTPS' ||
+        effectiveReq === 'FETCH' ||
+        effectiveReq === 'XHR' ||
+        effectiveReq === 'BEACON' ||
+        effectiveReq === 'EVENTSOURCE' ||
+        effectiveReq === 'WEBTRANSPORT'
+      );
+    case 'HTTP':
+      return (
+        effectiveReq === 'HTTP' ||
+        effectiveReq === 'HTTPS' ||
+        effectiveReq === 'FETCH' ||
+        effectiveReq === 'XHR' ||
+        effectiveReq === 'BEACON' ||
+        effectiveReq === 'EVENTSOURCE'
+      );
+    case 'WSS':
+    case 'WEBSOCKET':
+      return effectiveReq === 'WSS' || effectiveReq === 'WEBSOCKET';
+    case 'WS':
+      return effectiveReq === 'WS' || effectiveReq === 'WSS' || effectiveReq === 'WEBSOCKET';
+    case 'WEBTRANSPORT':
+      return effectiveReq === 'WEBTRANSPORT' || effectiveReq === 'HTTPS';
+    case 'MQTT/TLS':
+    case 'MQTTS':
+      return (
+        effectiveReq === 'MQTT/TLS' ||
+        effectiveReq === 'MQTTS' ||
+        effectiveReq === 'WSS' ||
+        effectiveReq === 'HTTPS'
+      );
+    default:
+      return false;
+  }
+}
+
+export function telemetryValueInRange(value: number, rangeSpec: string): boolean {
+  const clean = rangeSpec.trim();
+  const idx = clean.indexOf('..');
+  if (idx === -1) return true;
+  const minVal = Number(clean.slice(0, idx).trim());
+  const maxVal = Number(clean.slice(idx + 2).trim());
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return true;
+  return Number.isFinite(value) && value >= minVal && value <= maxVal;
+}
+
+export function authorizeNetworkRequest(
+  telemetria: TelemetriaBlock | undefined,
+  request: NetworkTelemetryRequest,
+  historialLog?: TelemetriaLogEntry[],
+  options?: TelemetryEnforcementOptions
+): TelemetriaLogEntry {
+  const modClean = request.modulo?.trim() || 'runtime';
+  const destClean = request.destino.trim();
+  const protoClean = request.protocolo?.trim() || '';
+  const requestedDatos = Array.from(
+    new Set(
+      [
+        ...(request.dato ? [request.dato.trim()] : []),
+        ...(request.datos ?? []).map((d) => d.trim()),
+        ...Object.keys(request.valoresNumericos ?? {}).map((k) => k.trim()),
+      ].filter(Boolean)
+    )
+  );
+  const primaryDato = requestedDatos[0] ?? '';
+
+  const recordAndThrow = (
+    datoLabel: string,
+    motivo: string,
+    requiredErr = false
+  ): never => {
+    const entry = createTelemetriaLogEntry(
+      modClean,
+      datoLabel,
+      destClean,
+      protoClean || 'HTTPS',
+      false,
+      motivo
+    );
+    historialLog?.push(entry);
+    options?.onLog?.(entry);
+    if (requiredErr) {
+      throw new EvalError({
+        kind: 'TelemetryRequired',
+        modulo: modClean,
+        action: destClean || datoLabel || 'network',
+      });
+    }
+    throw new EvalError({
+      kind: 'TelemetryViolation',
+      modulo: modClean,
+      dato: datoLabel,
+      destino: destClean,
+      motivo,
+    });
+  };
+
+  if (!telemetria) {
+    recordAndThrow(
+      primaryDato || '*',
+      `el archivo .koko no declara bloque TELEMETRIA para '${destClean || primaryDato || 'red'}'`,
+      true
+    );
+  }
+  const tel = telemetria!;
+
+  if (options?.revokedAll) {
+    recordAndThrow(primaryDato || '*', 'Todos los permisos de telemetría fueron revocados por el usuario');
+  }
+
+  if (!destClean) {
+    recordAndThrow(primaryDato || '*', 'Destino vacío no autorizado en TELEMETRIA.DESTINOS');
+  }
+
+  for (const d of requestedDatos) {
+    if (tel.datos_prohibidos.some((p) => p.trim().toLowerCase() === d.toLowerCase())) {
+      recordAndThrow(d, 'Dato prohibido explícitamente en DATOS_PROHIBIDOS');
+    }
+  }
+
+  const matchingEntries = tel.whitelist.filter((w) =>
+    telemetryDestinationMatches(w.destino, destClean)
+  );
+  if (matchingEntries.length === 0) {
+    recordAndThrow(primaryDato || '*', 'Destino no autorizado en TELEMETRIA.DESTINOS');
+  }
+
+  if (requestedDatos.length === 0) {
+    const protoMatch = matchingEntries.find((w) =>
+      telemetryProtocolMatches(w.protocolo, protoClean, destClean)
+    );
+    if (!protoMatch) {
+      recordAndThrow('*', `Protocolo '${protoClean || 'desconocido'}' no autorizado para '${destClean}'`);
+    }
+    const pm = protoMatch!;
+    const entry = createTelemetriaLogEntry(
+      modClean,
+      pm.dato,
+      destClean,
+      protoClean || pm.protocolo,
+      true,
+      'Canal TELEMETRIA autorizado'
+    );
+    historialLog?.push(entry);
+    options?.onLog?.(entry);
+    return entry;
+  }
+
+  let effectiveProtocol = protoClean;
+  for (const d of requestedDatos) {
+    if (options?.consentMap) {
+      const consentEntry = Object.entries(options.consentMap).find(
+        ([key]) => key.trim().toLowerCase() === d.toLowerCase()
+      );
+      if (consentEntry && consentEntry[1] === false) {
+        recordAndThrow(d, 'Permiso revocado o rechazado para este dato por el usuario');
+      }
+    }
+
+    const matched = matchingEntries.find((w) => w.dato.trim().toLowerCase() === d.toLowerCase());
+    if (!matched) {
+      recordAndThrow(d, 'Dato no autorizado en TELEMETRIA.DATOS_PERMITIDOS');
+    }
+    const m = matched!;
+
+    if (!telemetryProtocolMatches(m.protocolo, protoClean, destClean)) {
+      recordAndThrow(d, `Protocolo '${protoClean}' incompatible con '${m.protocolo}'`);
+    }
+    if (!effectiveProtocol) {
+      effectiveProtocol = m.protocolo;
+    }
+
+    const numericCandidate =
+      request.valoresNumericos?.[d] ?? (d === primaryDato ? request.valorNum : undefined);
+    if (numericCandidate !== undefined && Number.isFinite(numericCandidate)) {
+      const spec = tel.datos_permitidos.find(
+        (item) => item.nombre.trim().toLowerCase() === d.toLowerCase()
+      );
+      if (spec?.rango && !telemetryValueInRange(numericCandidate, spec.rango)) {
+        recordAndThrow(d, `Valor ${numericCandidate} fuera de rango permitido '${spec.rango}'`);
+      }
+    }
+  }
+
+  const entry = createTelemetriaLogEntry(
+    modClean,
+    requestedDatos.join(', '),
+    destClean,
+    effectiveProtocol || 'HTTPS',
+    true,
+    'Whitelist TELEMETRIA verificada'
+  );
+  historialLog?.push(entry);
+  options?.onLog?.(entry);
+  return entry;
+}
+
+// ============================================================================
+// FASE E.4: SEEDS APLICABLES (DELTA UPDATES INCREMENTALES)
+// ============================================================================
+
+export type SeedErrorCode =
+  | 'SignatureInvalid'
+  | 'TargetMismatch'
+  | 'BeforeRootMismatch'
+  | 'ModuleNotFound'
+  | 'ModuleHashMismatch'
+  | 'PatchHashMismatch'
+  | 'AfterRootMismatch'
+  | 'Parse';
+
+export class SeedError extends Error {
+  public readonly code: SeedErrorCode;
+
+  constructor(code: SeedErrorCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'SeedError';
+    this.code = code;
+  }
+}
+
+export interface Koko {
+  rima: Rima;
+  indice: IndexBlock;
+  modulos: ModuloItem[];
+  historial: HistorialBlock;
+  rootHash: string;
+  originRoot?: string;
+}
+
+function cloneSeed(seed: Seed): Seed {
+  return {
+    ...(seed.id !== undefined ? { id: seed.id } : {}),
+    target: seed.target,
+    before_root: seed.before_root,
+    after_root: seed.after_root,
+    changes: seed.changes.map((c) => ({ ...c })),
+    ...(seed.firma ? { firma: { ...seed.firma } } : {}),
+    changelog: seed.changelog,
+  };
+}
+
+function cloneRimaForKoko(rima: Rima): Rima {
+  return {
+    ...rima,
+    statements: rima.statements.map((stmt) => {
+      if (stmt.node.kind === 'Index') {
+        return {
+          ...stmt,
+          node: {
+            kind: 'Index',
+            index: {
+              modules: stmt.node.index.modules.map((m) => ({
+                ...m,
+                deps: [...m.deps],
+                capacidades: [...m.capacidades],
+                puede_llamar: [...m.puede_llamar],
+                no_puede_llamar: [...m.no_puede_llamar],
+              })),
+            },
+          },
+        };
+      }
+      if (stmt.node.kind === 'Modulos') {
+        return {
+          ...stmt,
+          node: {
+            kind: 'Modulos',
+            modulos: stmt.node.modulos.map((m) => ({
+              ...m,
+              capacidades: [...m.capacidades],
+              puede_llamar: [...m.puede_llamar],
+              no_puede_llamar: [...m.no_puede_llamar],
+            })),
+          },
+        };
+      }
+      if (stmt.node.kind === 'Historial') {
+        return {
+          ...stmt,
+          node: {
+            kind: 'Historial',
+            historial: {
+              seeds: [...stmt.node.historial.seeds],
+              ...(stmt.node.historial.seedEntries
+                ? { seedEntries: stmt.node.historial.seedEntries.map(cloneSeed) }
+                : {}),
+            },
+          },
+        };
+      }
+      if (stmt.node.kind === 'Seed') {
+        return {
+          ...stmt,
+          node: {
+            kind: 'Seed',
+            seed: cloneSeed(stmt.node.seed),
+          },
+        };
+      }
+      return stmt;
+    }),
+  };
+}
+
+export function createKokoFromSource(source: string): Koko {
+  try {
+    const rima = ParserV2.parse(source);
+    return createKokoFromRima(rima);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new SeedError('Parse', msg);
+  }
+}
+
+export function createKokoFromRima(rima: Rima): Koko {
+  const cloned = cloneRimaForKoko(rima);
+  const indice: IndexBlock = { modules: [] };
+  const modulos: ModuloItem[] = [];
+  const historial: HistorialBlock = { seeds: [], seedEntries: [] };
+
+  for (const stmt of cloned.statements) {
+    switch (stmt.node.kind) {
+      case 'Index':
+        indice.modules.push(
+          ...stmt.node.index.modules.map((m) => ({
+            ...m,
+            deps: [...m.deps],
+            capacidades: [...m.capacidades],
+            puede_llamar: [...m.puede_llamar],
+            no_puede_llamar: [...m.no_puede_llamar],
+          }))
+        );
+        break;
+      case 'Modulos':
+        modulos.push(
+          ...stmt.node.modulos.map((m) => ({
+            ...m,
+            capacidades: [...m.capacidades],
+            puede_llamar: [...m.puede_llamar],
+            no_puede_llamar: [...m.no_puede_llamar],
+          }))
+        );
+        break;
+      case 'Historial':
+        historial.seeds.push(...stmt.node.historial.seeds);
+        if (stmt.node.historial.seedEntries) {
+          historial.seedEntries!.push(...stmt.node.historial.seedEntries.map(cloneSeed));
+        }
+        break;
+      case 'Seed': {
+        const s = cloneSeed(stmt.node.seed);
+        if (s.id && s.id.length > 0) {
+          historial.seeds.push(s.id);
+        }
+        historial.seedEntries!.push(s);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  if (indice.modules.length === 0 && modulos.length > 0) {
+    for (const m of modulos) {
+      indice.modules.push({
+        name: m.nombre,
+        hash: m.hash ?? computeModuleHash(m.recurso),
+        size_bytes: new TextEncoder().encode(m.recurso).length,
+        deps: [],
+        capacidades: [...m.capacidades],
+        puede_llamar: [...m.puede_llamar],
+        no_puede_llamar: [...m.no_puede_llamar],
+      });
+    }
+  }
+
+  const rootHash = computeIndiceRoot(indice);
+  return {
+    rima: cloned,
+    indice,
+    modulos,
+    historial,
+    rootHash,
+  };
+}
+
+export function verifySeedSignature(seed: Seed, expectedPublicKey?: Uint8Array): boolean {
+  const firma = seed.firma;
+  if (!firma) {
+    if (expectedPublicKey) {
+      throw new SeedError('SignatureInvalid', 'falta bloque FIRMA en el seed');
+    }
+    return false;
+  }
+
+  if (firma.algoritmo.trim().toUpperCase() !== 'ML-DSA-44') {
+    throw new SeedError('SignatureInvalid', `algoritmo no soportado: '${firma.algoritmo}'`);
+  }
+
+  const payload = canonicalSeedPayload(seed);
+  const declaredHashRaw = firma.hash?.trim();
+  if (!declaredHashRaw) {
+    throw new SeedError('SignatureInvalid', 'falta campo Hash en firma del seed');
+  }
+  if (!declaredHashRaw.toLowerCase().startsWith('blake3:')) {
+    throw new SeedError('SignatureInvalid', 'Hash de firma debe usar prefijo blake3:');
+  }
+
+  const declaredHex = declaredHashRaw.slice(7);
+  if (!/^[0-9a-fA-F]{64}$/.test(declaredHex)) {
+    throw new SeedError('SignatureInvalid', 'formato de hash BLAKE3 inválido');
+  }
+
+  const payloadBytes = new TextEncoder().encode(payload);
+  const computedHex = Blake3.hex(payloadBytes);
+  if (declaredHex.toLowerCase() !== computedHex.toLowerCase()) {
+    throw new SeedError('SignatureInvalid', 'hash BLAKE3 del seed no coincide con el payload');
+  }
+
+  if (!firma.sello) {
+    throw new SeedError('SignatureInvalid', 'falta campo Sello en firma del seed');
+  }
+  const sigBytes = decodeBase64(firma.sello);
+  if (!sigBytes || sigBytes.length !== 2420) {
+    throw new SeedError(
+      'SignatureInvalid',
+      'Sello Base64 malformado o longitud de firma ML-DSA-44 inválida'
+    );
+  }
+
+  let pkBytes: Uint8Array;
+  if (firma.publicKey) {
+    const decodedPk = decodeBase64(firma.publicKey);
+    if (!decodedPk || decodedPk.length !== 1312) {
+      throw new SeedError(
+        'SignatureInvalid',
+        'PublicKey Base64 malformada o longitud ML-DSA-44 inválida'
+      );
+    }
+    if (expectedPublicKey) {
+      if (
+        expectedPublicKey.length !== decodedPk.length ||
+        !decodedPk.every((b, i) => b === expectedPublicKey[i])
+      ) {
+        throw new SeedError(
+          'SignatureInvalid',
+          'PublicKey embebida no coincide con la llave esperada'
+        );
+      }
+    }
+    pkBytes = decodedPk;
+  } else if (expectedPublicKey) {
+    if (expectedPublicKey.length !== 1312) {
+      throw new SeedError('SignatureInvalid', 'longitud de llave pública esperada inválida');
+    }
+    pkBytes = expectedPublicKey;
+  } else {
+    throw new SeedError('SignatureInvalid', 'falta PublicKey para verificar el Sello del seed');
+  }
+
+  if (!MLDSA44Engine.verify(payloadBytes, sigBytes, pkBytes)) {
+    throw new SeedError('SignatureInvalid', 'firma ML-DSA-44 inválida');
+  }
+
+  return true;
+}
+
+export function aplicarSeed(
+  kokoActual: Koko,
+  seed: Seed,
+  expectedPublicKey?: Uint8Array
+): Koko {
+  // 1. Verificar firma del autor del seed (si está firmado o se exige PK)
+  verifySeedSignature(seed, expectedPublicKey);
+
+  // 2. Verificar target y before_root contra la raíz actual del .koko
+  const actualRoot = computeIndiceRoot(kokoActual.indice);
+  const actualRootNorm = normalizeBlake3Hash(actualRoot);
+
+  if (seed.target.trim().length > 0) {
+    const targetNorm = normalizeBlake3Hash(seed.target);
+    const originMatches =
+      kokoActual.originRoot !== undefined &&
+      normalizeBlake3Hash(kokoActual.originRoot) === targetNorm;
+    if (!originMatches && targetNorm !== actualRootNorm) {
+      throw new SeedError(
+        'TargetMismatch',
+        `el seed apunta al target '${seed.target}', pero el .koko actual es '${kokoActual.originRoot ?? actualRoot}'`
+      );
+    }
+  }
+
+  const beforeNorm = normalizeBlake3Hash(seed.before_root);
+  if (!beforeNorm || beforeNorm !== actualRootNorm) {
+    throw new SeedError(
+      'BeforeRootMismatch',
+      `before_root esperado '${seed.before_root}', raíz actual '${actualRoot}'`
+    );
+  }
+
+  // 3. Reemplazar cada módulo modificado y 4. Recalcular hash BLAKE3
+  const newIndice: IndexBlock = {
+    modules: kokoActual.indice.modules.map((m) => ({
+      ...m,
+      deps: [...m.deps],
+      capacidades: [...m.capacidades],
+      puede_llamar: [...m.puede_llamar],
+      no_puede_llamar: [...m.no_puede_llamar],
+    })),
+  };
+  const newModulos: ModuloItem[] = kokoActual.modulos.map((m) => ({
+    ...m,
+    capacidades: [...m.capacidades],
+    puede_llamar: [...m.puede_llamar],
+    no_puede_llamar: [...m.no_puede_llamar],
+  }));
+
+  const encoder = new TextEncoder();
+
+  for (const change of seed.changes) {
+    const modPos = newModulos.findIndex((m) => m.nombre === change.module);
+    const idxPos = newIndice.modules.findIndex((e) => e.name === change.module);
+
+    if (modPos === -1 && idxPos === -1) {
+      throw new SeedError(
+        'ModuleNotFound',
+        `módulo '${change.module}' no existe en el .koko actual`
+      );
+    }
+
+    const currentHash =
+      idxPos !== -1
+        ? newIndice.modules[idxPos].hash
+        : newModulos[modPos].hash ?? computeModuleHash(newModulos[modPos].recurso);
+
+    if (
+      change.hash_old.trim().length > 0 &&
+      normalizeBlake3Hash(change.hash_old) !== normalizeBlake3Hash(currentHash)
+    ) {
+      throw new SeedError(
+        'ModuleHashMismatch',
+        `módulo '${change.module}' tiene hash '${currentHash}' pero el seed esperaba '${change.hash_old}'`
+      );
+    }
+
+    const newHash = computeModuleHash(change.patch);
+    if (
+      change.hash_new.trim().length > 0 &&
+      normalizeBlake3Hash(change.hash_new) !== normalizeBlake3Hash(newHash)
+    ) {
+      throw new SeedError(
+        'PatchHashMismatch',
+        `patch para '${change.module}' produce hash '${newHash}' distinto de '${change.hash_new}'`
+      );
+    }
+
+    if (modPos !== -1) {
+      newModulos[modPos].recurso = change.patch;
+      newModulos[modPos].hash = newHash;
+    }
+    if (idxPos !== -1) {
+      newIndice.modules[idxPos].hash = newHash;
+      newIndice.modules[idxPos].size_bytes = encoder.encode(change.patch).length;
+    }
+  }
+
+  // 5. Recalcular el hash del INDICE completo
+  const newRoot = computeIndiceRoot(newIndice);
+
+  // 6. Verificar que el resultado tiene seed.after_root
+  const afterNorm = normalizeBlake3Hash(seed.after_root);
+  if (!afterNorm || afterNorm !== normalizeBlake3Hash(newRoot)) {
+    throw new SeedError(
+      'AfterRootMismatch',
+      `after_root esperado '${seed.after_root}', resultado recalculado '${newRoot}'`
+    );
+  }
+
+  // 7. Sincronizar AST Rima e HistorialBlock
+  const newRima = cloneRimaForKoko(kokoActual.rima);
+  let updatedIndiceStmt = false;
+  for (const stmt of newRima.statements) {
+    if (stmt.node.kind === 'Index' && !updatedIndiceStmt) {
+      stmt.node.index = {
+        modules: newIndice.modules.map((m) => ({
+          ...m,
+          deps: [...m.deps],
+          capacidades: [...m.capacidades],
+          puede_llamar: [...m.puede_llamar],
+          no_puede_llamar: [...m.no_puede_llamar],
+        })),
+      };
+      updatedIndiceStmt = true;
+    } else if (stmt.node.kind === 'Modulos') {
+      stmt.node.modulos = stmt.node.modulos.map((m) => {
+        const updated = newModulos.find((nm) => nm.nombre === m.nombre);
+        return updated
+          ? {
+              ...updated,
+              capacidades: [...updated.capacidades],
+              puede_llamar: [...updated.puede_llamar],
+              no_puede_llamar: [...updated.no_puede_llamar],
+            }
+          : m;
+      });
+    }
+  }
+
+  const newSeeds = [...kokoActual.historial.seeds];
+  const seedLabel = seed.id && seed.id.length > 0 ? seed.id : seed.after_root;
+  if (seedLabel && !newSeeds.includes(seedLabel)) {
+    newSeeds.push(seedLabel);
+  }
+
+  const newSeedEntries = [...(kokoActual.historial.seedEntries ?? [])];
+  const alreadyRecorded = newSeedEntries.some(
+    (existing) =>
+      normalizeBlake3Hash(existing.before_root) === beforeNorm &&
+      normalizeBlake3Hash(existing.after_root) === afterNorm
+  );
+  if (!alreadyRecorded) {
+    newSeedEntries.push(cloneSeed(seed));
+  }
+
+  return {
+    rima: newRima,
+    indice: newIndice,
+    modulos: newModulos,
+    historial: {
+      seeds: newSeeds,
+      ...(newSeedEntries.length > 0 ? { seedEntries: newSeedEntries } : {}),
+    },
+    rootHash: newRoot,
+    originRoot: kokoActual.originRoot ?? actualRoot,
+  };
+}
+
+export interface CreateSeedOptions {
+  id?: string;
+  target?: string;
+  changelog?: string;
+  privateKey?: MLDSAPrivateKey | Uint8Array;
+  publicKey?: Uint8Array;
+}
+
+export function createSeed(
+  baseKoko: Koko,
+  changesInput: ReadonlyArray<{ module: string; patch: string }>,
+  options?: CreateSeedOptions
+): Seed {
+  const beforeRoot = normalizeBlake3Prefixed(computeIndiceRoot(baseKoko.indice));
+  const simulatedIndice: IndexBlock = {
+    modules: baseKoko.indice.modules.map((m) => ({
+      ...m,
+      deps: [...m.deps],
+      capacidades: [...m.capacidades],
+      puede_llamar: [...m.puede_llamar],
+      no_puede_llamar: [...m.no_puede_llamar],
+    })),
+  };
+
+  const encoder = new TextEncoder();
+  const changes: SeedChange[] = [];
+
+  for (const input of changesInput) {
+    const idxEntry = simulatedIndice.modules.find((m) => m.name === input.module);
+    const modItem = baseKoko.modulos.find((m) => m.nombre === input.module);
+    if (!idxEntry && !modItem) {
+      throw new SeedError(
+        'ModuleNotFound',
+        `módulo '${input.module}' no existe en el .koko base`
+      );
+    }
+
+    const oldHashRaw = idxEntry
+      ? idxEntry.hash
+      : modItem!.hash ?? computeModuleHash(modItem!.recurso);
+    const hashOld = normalizeBlake3Prefixed(oldHashRaw);
+    const hashNew = normalizeBlake3Prefixed(computeModuleHash(input.patch));
+
+    if (idxEntry) {
+      idxEntry.hash = hashNew;
+      idxEntry.size_bytes = encoder.encode(input.patch).length;
+    }
+
+    changes.push({
+      module: input.module,
+      hash_old: hashOld,
+      hash_new: hashNew,
+      patch: input.patch,
+    });
+  }
+
+  const afterRoot = normalizeBlake3Prefixed(computeIndiceRoot(simulatedIndice));
+  const target = normalizeBlake3Prefixed(
+    options?.target ?? baseKoko.originRoot ?? beforeRoot
+  );
+
+  const seed: Seed = {
+    ...(options?.id ? { id: options.id } : {}),
+    target,
+    before_root: beforeRoot,
+    after_root: afterRoot,
+    changes,
+    changelog: options?.changelog ?? 'delta update',
+  };
+
+  if (options?.privateKey) {
+    const payloadBytes = encoder.encode(canonicalSeedPayload(seed));
+    const hash = `blake3:${Blake3.hex(payloadBytes)}`;
+    const sig = MLDSA44Engine.sign(payloadBytes, options.privateKey);
+    const pkBytes =
+      options.publicKey ??
+      (options.privateKey instanceof Uint8Array
+        ? undefined
+        : options.privateKey.publicKey.encoded);
+    seed.firma = {
+      algoritmo: 'ML-DSA-44',
+      hash,
+      sello: encodeBase64(sig.encoded),
+      ...(pkBytes ? { publicKey: encodeBase64(pkBytes) } : {}),
+    };
+  }
+
+  return seed;
 }

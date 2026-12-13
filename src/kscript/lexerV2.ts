@@ -1,6 +1,6 @@
-// Módulo `lexerV2`: convierte texto K-Script / .koko v2.0 en tokens con spans.
+// Módulo `lexerV2`: convierte texto K-Script / .koko v3.0 en tokens con spans.
 // Port directo de `korivm/src/kscript/lexer.rs` a TypeScript estricto.
-// Alineado con `src/kscript/ast.ts` (v2.0). Sin dependencias externas.
+// Alineado con `src/kscript/ast.ts`, `uiAst.ts` y `parserV2.ts`. Sin dependencias externas.
 
 import type { Span } from './ast';
 
@@ -23,6 +23,7 @@ export type Token =
   | { type: 'colon' }
   | { type: 'comma' }
   | { type: 'semicolon' }
+  | { type: 'dot' }
   | { type: 'openBracket' }
   | { type: 'closeBracket' }
   | { type: 'openParen' }
@@ -48,6 +49,16 @@ export type Token =
   | { type: 'glyphVertical' }
   | { type: 'glyphHorizontal' }
   | { type: 'glyphMap' }
+  // Glifos UI / Ayni (Rosa de los Vientos + Aire + Ventana)
+  | { type: 'windRoseNorth' }
+  | { type: 'windRoseNorthSub' }
+  | { type: 'windRoseWest' }
+  | { type: 'windRoseWestTotal' }
+  | { type: 'windRoseCenter' }
+  | { type: 'windRoseEast' }
+  | { type: 'windRoseSouth' }
+  | { type: 'windowSquare' }
+  | { type: 'airDash'; count: number }
   // Control
   | { type: 'comment'; value: string }
   | { type: 'newline' }
@@ -79,6 +90,8 @@ export function tokenKindName(t: Token): string {
       return "','";
     case 'semicolon':
       return "';'";
+    case 'dot':
+      return "'.'";
     case 'openBracket':
       return "'['";
     case 'closeBracket':
@@ -125,6 +138,24 @@ export function tokenKindName(t: Token): string {
       return "'•-'";
     case 'glyphMap':
       return "'🗺️'";
+    case 'windRoseNorth':
+      return "'[^]'";
+    case 'windRoseNorthSub':
+      return "'[^S]'";
+    case 'windRoseWest':
+      return "'[<|]'";
+    case 'windRoseWestTotal':
+      return "'[<|T]'";
+    case 'windRoseCenter':
+      return "'[□]'";
+    case 'windRoseEast':
+      return "'[|>]'";
+    case 'windRoseSouth':
+      return "'[v]'";
+    case 'windowSquare':
+      return "'▢'";
+    case 'airDash':
+      return "'-'";
     case 'comment':
       return 'comentario';
     case 'newline':
@@ -175,6 +206,13 @@ export class Lexer {
     return this.chars[this.pos + offset];
   }
 
+  private matchesSequence(seq: string[]): boolean {
+    for (let i = 0; i < seq.length; i++) {
+      if (this.chars[this.pos + i] !== seq[i]) return false;
+    }
+    return true;
+  }
+
   private advance(): string | undefined {
     const c = this.chars[this.pos];
     if (c === undefined) return undefined;
@@ -186,6 +224,12 @@ export class Lexer {
       this.col++;
     }
     return c;
+  }
+
+  private advanceBy(count: number): void {
+    for (let i = 0; i < count; i++) {
+      this.advance();
+    }
   }
 
   private currentSpan(startLine: number, startCol: number, startOffset: number): Span {
@@ -205,13 +249,30 @@ export class Lexer {
 
   tokenize(): SpannedToken[] {
     const tokens: SpannedToken[] = [];
+    let atLineStart = true;
+    let inUiSection = false;
+    let inUiAirLine = false;
+
+    const pushToken = (token: Token, span: Span): void => {
+      tokens.push({ token, span });
+    };
+
+    const isModifierColonPrefix = (): boolean => {
+      const len = tokens.length;
+      return (
+        len >= 2 &&
+        tokens[len - 1].token.type === 'colon' &&
+        tokens[len - 2].token.type === 'modifier'
+      );
+    };
+
     while (true) {
       this.skipWhitespaceNonNewline();
       if (this.pos >= this.chars.length) {
-        tokens.push({
-          token: { type: 'eof' },
-          span: { line: this.line, col: this.col, offset: this.pos, len: 0 },
-        });
+        pushToken(
+          { type: 'eof' },
+          { line: this.line, col: this.col, offset: this.pos, len: 0 }
+        );
         return tokens;
       }
 
@@ -221,7 +282,9 @@ export class Lexer {
       if (c === '\n') {
         const [l, col, off] = [this.line, this.col, this.pos];
         this.advance();
-        tokens.push({ token: { type: 'newline' }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'newline' }, this.currentSpan(l, col, off));
+        atLineStart = true;
+        inUiAirLine = false;
         continue;
       }
 
@@ -232,7 +295,54 @@ export class Lexer {
         while (this.peek() !== undefined && this.peek() !== '\n') {
           comment += this.advance();
         }
-        tokens.push({ token: { type: 'comment', value: comment }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'comment', value: comment }, this.currentSpan(l, col, off));
+        continue;
+      }
+
+      // Glifos UI de Rosa de los Vientos: [^], [^S], [<|], [<|T], [□], [|>], [v]
+      if (c === '[') {
+        const [l, col, off] = [this.line, this.col, this.pos];
+        let windRoseTok: Token | null = null;
+        let windRoseLen = 0;
+
+        if (this.matchesSequence(['[', '^', 'S', ']'])) {
+          windRoseTok = { type: 'windRoseNorthSub' };
+          windRoseLen = 4;
+        } else if (this.matchesSequence(['[', '^', ']'])) {
+          windRoseTok = { type: 'windRoseNorth' };
+          windRoseLen = 3;
+        } else if (this.matchesSequence(['[', '<', '|', 'T', ']'])) {
+          windRoseTok = { type: 'windRoseWestTotal' };
+          windRoseLen = 5;
+        } else if (this.matchesSequence(['[', '<', '|', ']'])) {
+          windRoseTok = { type: 'windRoseWest' };
+          windRoseLen = 4;
+        } else if (this.matchesSequence(['[', '□', ']'])) {
+          windRoseTok = { type: 'windRoseCenter' };
+          windRoseLen = 3;
+        } else if (this.matchesSequence(['[', '|', '>', ']'])) {
+          windRoseTok = { type: 'windRoseEast' };
+          windRoseLen = 4;
+        } else if (this.matchesSequence(['[', 'v', ']'])) {
+          windRoseTok = { type: 'windRoseSouth' };
+          windRoseLen = 3;
+        }
+
+        if (windRoseTok) {
+          this.advanceBy(windRoseLen);
+          pushToken(windRoseTok, this.currentSpan(l, col, off));
+          atLineStart = false;
+          inUiAirLine = true;
+          continue;
+        }
+      }
+
+      // Control de ventana UI: ▢
+      if (c === '▢') {
+        const [l, col, off] = [this.line, this.col, this.pos];
+        this.advance();
+        pushToken({ type: 'windowSquare' }, this.currentSpan(l, col, off));
+        atLineStart = false;
         continue;
       }
 
@@ -243,12 +353,18 @@ export class Lexer {
         const next = this.peek();
         if (next === '|') {
           this.advance();
-          tokens.push({ token: { type: 'glyphVertical' }, span: this.currentSpan(l, col, off) });
+          pushToken({ type: 'glyphVertical' }, this.currentSpan(l, col, off));
         } else if (next === '-') {
           this.advance();
-          tokens.push({ token: { type: 'glyphHorizontal' }, span: this.currentSpan(l, col, off) });
+          pushToken({ type: 'glyphHorizontal' }, this.currentSpan(l, col, off));
         } else {
           throw this.makeError("se esperaba '|' o '-' después de '•'", l, col, off);
+        }
+        if (atLineStart) {
+          if (inUiSection) {
+            inUiAirLine = true;
+          }
+          atLineStart = false;
         }
         continue;
       }
@@ -261,7 +377,13 @@ export class Lexer {
         if (this.peek() === '\uFE0F') {
           this.advance();
         }
-        tokens.push({ token: { type: 'glyphMap' }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'glyphMap' }, this.currentSpan(l, col, off));
+        if (atLineStart) {
+          if (inUiSection) {
+            inUiAirLine = true;
+          }
+          atLineStart = false;
+        }
         continue;
       }
 
@@ -273,7 +395,12 @@ export class Lexer {
         if (name === '') {
           throw this.makeError("se esperaba identificador después de '@'", l, col, off);
         }
-        tokens.push({ token: { type: 'reference', value: name }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'reference', value: name }, this.currentSpan(l, col, off));
+        if (atLineStart) {
+          inUiSection = false;
+          inUiAirLine = false;
+          atLineStart = false;
+        }
         continue;
       }
 
@@ -285,7 +412,12 @@ export class Lexer {
         if (name === '') {
           throw this.makeError("se esperaba identificador después de '?'", l, col, off);
         }
-        tokens.push({ token: { type: 'conditional', value: name }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'conditional', value: name }, this.currentSpan(l, col, off));
+        if (atLineStart) {
+          inUiSection = false;
+          inUiAirLine = false;
+          atLineStart = false;
+        }
         continue;
       }
 
@@ -297,7 +429,13 @@ export class Lexer {
         if (name === '') {
           throw this.makeError("se esperaba identificador después de '~'", l, col, off);
         }
-        tokens.push({ token: { type: 'modifier', value: name }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'modifier', value: name }, this.currentSpan(l, col, off));
+        if (atLineStart) {
+          if (inUiSection) {
+            inUiAirLine = true;
+          }
+          atLineStart = false;
+        }
         continue;
       }
 
@@ -305,15 +443,57 @@ export class Lexer {
       if (c === '"' || c === "'") {
         const [l, col, off] = [this.line, this.col, this.pos];
         const s = this.readString(c);
-        tokens.push({ token: { type: 'string', value: s }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'string', value: s }, this.currentSpan(l, col, off));
+        if (atLineStart) {
+          inUiSection = false;
+          inUiAirLine = false;
+          atLineStart = false;
+        }
         continue;
+      }
+
+      // Guiones en contexto UI (`-`, `--`, `---`) y flecha `->`
+      if (c === '-' && this.peekAt(1) === '>') {
+        const [l, col, off] = [this.line, this.col, this.pos];
+        this.advance();
+        this.advance();
+        pushToken({ type: 'arrow' }, this.currentSpan(l, col, off));
+        atLineStart = false;
+        continue;
+      }
+
+      if (c === '-' && inUiAirLine) {
+        const next = this.peekAt(1);
+        const allowAirDash =
+          next === '-' ||
+          next === undefined ||
+          !isDigit(next) ||
+          !isModifierColonPrefix();
+        if (allowAirDash) {
+          const [l, col, off] = [this.line, this.col, this.pos];
+          let dashCount = 0;
+          while (this.peek() === '-' && this.peekAt(1) !== '>') {
+            this.advance();
+            dashCount++;
+          }
+          if (dashCount > 0) {
+            pushToken({ type: 'airDash', count: dashCount }, this.currentSpan(l, col, off));
+            atLineStart = false;
+            continue;
+          }
+        }
       }
 
       // Números (incluyendo negativos)
       if (isDigit(c) || (c === '-' && this.peekAt(1) !== undefined && isDigit(this.peekAt(1)!))) {
         const [l, col, off] = [this.line, this.col, this.pos];
         const tok = this.readNumber();
-        tokens.push({ token: tok, span: this.currentSpan(l, col, off) });
+        pushToken(tok, this.currentSpan(l, col, off));
+        if (atLineStart) {
+          inUiSection = false;
+          inUiAirLine = false;
+          atLineStart = false;
+        }
         continue;
       }
 
@@ -321,7 +501,24 @@ export class Lexer {
       if (isAlpha(c) || c === '_') {
         const [l, col, off] = [this.line, this.col, this.pos];
         const name = this.readIdentifierBody();
-        tokens.push({ token: { type: 'identifier', value: name }, span: this.currentSpan(l, col, off) });
+        pushToken({ type: 'identifier', value: name }, this.currentSpan(l, col, off));
+        if (atLineStart) {
+          let lookahead = 0;
+          while (
+            this.peekAt(lookahead) === ' ' ||
+            this.peekAt(lookahead) === '\t'
+          ) {
+            lookahead++;
+          }
+          if (name.toUpperCase() === 'UI' && this.peekAt(lookahead) === ':') {
+            inUiSection = true;
+            inUiAirLine = true;
+          } else {
+            inUiSection = false;
+            inUiAirLine = false;
+          }
+          atLineStart = false;
+        }
         continue;
       }
 
@@ -342,7 +539,8 @@ export class Lexer {
       if (matched2 && tok2) {
         this.advance();
         this.advance();
-        tokens.push({ token: tok2, span: this.currentSpan(l, col, off) });
+        pushToken(tok2, this.currentSpan(l, col, off));
+        atLineStart = false;
         continue;
       }
 
@@ -357,6 +555,9 @@ export class Lexer {
           break;
         case ';':
           tok1 = { type: 'semicolon' };
+          break;
+        case '.':
+          tok1 = { type: 'dot' };
           break;
         case '[':
           tok1 = { type: 'openBracket' };
@@ -401,7 +602,8 @@ export class Lexer {
           throw this.makeError(`carácter inesperado '${c}'`, l, col, off);
       }
       this.advance();
-      tokens.push({ token: tok1, span: this.currentSpan(l, col, off) });
+      pushToken(tok1, this.currentSpan(l, col, off));
+      atLineStart = false;
     }
   }
 
@@ -485,7 +687,12 @@ export class Lexer {
       if (isDigit(c)) {
         s += c;
         this.advance();
-      } else if (c === '.' && !hasDot) {
+      } else if (
+        c === '.' &&
+        !hasDot &&
+        this.peekAt(1) !== undefined &&
+        isDigit(this.peekAt(1)!)
+      ) {
         if (s === '' || s === '-') break;
         hasDot = true;
         s += c;
