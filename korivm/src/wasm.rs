@@ -4,10 +4,17 @@
 //! programas K-Script / `.koko` v2.0 y devuelve el resultado en JSON.
 
 use crate::kscript::ast::{
-    decode_base64, CapaItem, FileVersion, FirmaBlock, LayoutSection, Manifiesto, ModuloItem,
-    Parametro, ReferenciaResult, WeightsBlock,
+    decode_base64, CapaItem, DatoPermitido, FileVersion, FirmaBlock, HistorialBlock, IndexBlock,
+    LayoutSection, Manifiesto, ModuleEntry, ModuloItem, Parametro, RecursosBlock, ReferenciaResult,
+    Seed, SeedChange, TelemetriaBlock, TelemetriaDestino, TelemetriaLogEntry,
+    TelemetriaWhitelistEntry, WeightsBlock,
 };
-use crate::kscript::evaluator::{CompressionStats, EvaluationResult, Value};
+use crate::kscript::evaluator::{CompressionStats, EvaluationResult, RuntimeCapabilities, Value};
+use crate::kscript::ui_ast::{
+    AirScale, KokoTheme, KokoUiSection, KokoUiTree, ResponsiveMutation, UiContent, UiContentItem,
+    UiGlyphLayout, UiGlyphOrientation, UiModifier, UiReference, WindRoseLayout, WindRoseSlot,
+};
+use crate::kscript::ui_tokens::{UiGridSpec, VibeTokens};
 use crate::{Evaluator, Parser};
 use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
@@ -63,6 +70,30 @@ pub fn evaluate_koko_json_with_pk(source: &str, expected_pk: Option<&[u8]>) -> S
     }
 }
 
+pub fn evaluate_koko_json_with_capabilities(
+    source: &str,
+    expected_pk: Option<&[u8]>,
+    capabilities: RuntimeCapabilities,
+) -> String {
+    let rima = match Parser::parse(source) {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"parse\",\"error\":{}}}",
+                json_string(&e.to_string())
+            );
+        }
+    };
+
+    match Evaluator::evaluate_with_capabilities(&rima, expected_pk, None, capabilities) {
+        Ok(res) => result_to_json(&rima.name, rima.version, &res),
+        Err(e) => format!(
+            "{{\"ok\":false,\"stage\":\"eval\",\"error\":{}}}",
+            json_string(&e.to_string())
+        ),
+    }
+}
+
 fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> String {
     let version_str = match version {
         FileVersion::KScriptV11 => "KScriptV11",
@@ -84,8 +115,21 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         None => "null".to_string(),
     };
     let layout_json = layout_sections_to_json(&res.layout);
+    let ui_tree_json = match &res.ui_tree {
+        Some(tree) => ui_tree_to_json(tree),
+        None => "null".to_string(),
+    };
     let manifiesto_json = match &res.manifiesto {
         Some(m) => manifiesto_to_json(m),
+        None => "null".to_string(),
+    };
+    let indice_json = indice_to_json(&res.indice);
+    let historial_json = match &res.historial {
+        Some(h) => historial_to_json(h),
+        None => "null".to_string(),
+    };
+    let recursos_json = match &res.recursos_declarados {
+        Some(r) => recursos_to_json(r),
         None => "null".to_string(),
     };
     let firma_json = match &res.firma {
@@ -120,6 +164,16 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         .map(modulo_item_to_json)
         .collect::<Vec<_>>()
         .join(",");
+    let telemetria_json = match &res.telemetria {
+        Some(t) => telemetria_to_json(t),
+        None => "null".to_string(),
+    };
+    let historial_telemetria_json = res
+        .historial_telemetria
+        .iter()
+        .map(telemetria_log_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
     let referencia_json = match &res.referencia {
         Some(r) => referencia_to_json(r),
         None => "null".to_string(),
@@ -141,7 +195,14 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
     format!(
         "{{\"ok\":true,\"rimaName\":{},\"version\":{},\"finalState\":[{}],\
 \"poincareNorm\":{},\"invariantsPreserved\":{},\"topology\":{},\
-\"weights\":{},\"layout\":[{}],\"manifiesto\":{},\"firma\":{},\"firmaVerificada\":{},\"composicion\":[{}],\"modulos\":[{}],\"referencia\":{},\"referencias\":[{}],\"snapshotCount\":{},\"canRollback\":{},\"residuo_renderizable\":{},\"residuo_audio\":{},\"residuo_3d\":{},\"compressionStats\":{},\"lastValue\":{},\"history\":[{}]}}",
+\"weights\":{},\"layout\":[{}],\"uiTree\":{},\"manifiesto\":{},\
+\"indice\":{},\"historial\":{},\
+\"recursos_declarados\":{},\"firma\":{},\"firmaVerificada\":{},\
+\"composicion\":[{}],\"modulos\":[{}],\"telemetria\":{},\"historial_telemetria\":[{}],\
+\"referencia\":{},\"referencias\":[{}],\
+\"snapshotCount\":{},\"canRollback\":{},\"residuo_renderizable\":{},\
+\"residuo_audio\":{},\"residuo_3d\":{},\"compressionStats\":{},\
+\"lastValue\":{},\"history\":[{}]}}",
         json_string(name),
         json_string(version_str),
         state_json,
@@ -150,11 +211,17 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         topology_json,
         weights_json,
         layout_json,
+        ui_tree_json,
         manifiesto_json,
+        indice_json,
+        historial_json,
+        recursos_json,
         firma_json,
         res.firma_verificada,
         composicion_json,
         modulos_json,
+        telemetria_json,
+        historial_telemetria_json,
         referencia_json,
         referencias_json,
         res.snapshot_count,
@@ -183,6 +250,15 @@ fn manifiesto_to_json(m: &Manifiesto) -> String {
         opt_json_string(&m.icono),
         opt_json_string(&m.formato),
         opt_json_string(&m.codificacion),
+    )
+}
+
+fn recursos_to_json(r: &RecursosBlock) -> String {
+    format!(
+        "{{\"memoriaMax\":{},\"gpuMax\":{},\"cpuMax\":{}}}",
+        opt_json_string(&r.memoria_max),
+        opt_json_string(&r.gpu_max),
+        opt_json_string(&r.cpu_max),
     )
 }
 
@@ -217,10 +293,101 @@ fn capa_item_to_json(c: &CapaItem) -> String {
     )
 }
 
+fn string_slice_to_json_items(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|s| json_string(s))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn module_entry_to_json(entry: &ModuleEntry) -> String {
+    let deps = string_slice_to_json_items(&entry.deps);
+    let caps = string_slice_to_json_items(&entry.capacidades);
+    let allow = string_slice_to_json_items(&entry.puede_llamar);
+    let deny = string_slice_to_json_items(&entry.no_puede_llamar);
+    format!(
+        "{{\"name\":{},\"hash\":{},\"size_bytes\":{},\"deps\":[{}],\"capacidades\":[{}],\"puede_llamar\":[{}],\"no_puede_llamar\":[{}]}}",
+        json_string(&entry.name),
+        json_string(&entry.hash),
+        entry.size_bytes,
+        deps,
+        caps,
+        allow,
+        deny,
+    )
+}
+
+fn indice_to_json(idx: &IndexBlock) -> String {
+    let modules = idx
+        .modules
+        .iter()
+        .map(module_entry_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"modules\":[{}]}}", modules)
+}
+
+fn seed_change_to_json(c: &SeedChange) -> String {
+    format!(
+        "{{\"module\":{},\"hash_old\":{},\"hash_new\":{},\"patch\":{}}}",
+        json_string(&c.module),
+        json_string(&c.hash_old),
+        json_string(&c.hash_new),
+        json_string(&c.patch),
+    )
+}
+
+fn seed_to_json(s: &Seed) -> String {
+    let changes = s
+        .changes
+        .iter()
+        .map(seed_change_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let firma_json = match &s.firma {
+        Some(f) => firma_to_json(f),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"id\":{},\"target\":{},\"before_root\":{},\"after_root\":{},\"changes\":[{}],\"firma\":{},\"changelog\":{}}}",
+        opt_json_string(&s.id),
+        json_string(&s.target),
+        json_string(&s.before_root),
+        json_string(&s.after_root),
+        changes,
+        firma_json,
+        json_string(&s.changelog),
+    )
+}
+
+fn historial_to_json(h: &HistorialBlock) -> String {
+    let seeds = h
+        .seeds
+        .iter()
+        .map(|s| json_string(s))
+        .collect::<Vec<_>>()
+        .join(",");
+    if h.seed_entries.is_empty() {
+        format!("{{\"seeds\":[{}]}}", seeds)
+    } else {
+        let entries = h
+            .seed_entries
+            .iter()
+            .map(seed_to_json)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"seeds\":[{}],\"seedEntries\":[{}]}}", seeds, entries)
+    }
+}
+
 fn modulo_item_to_json(m: &ModuloItem) -> String {
     let estado = if m.activo { "activo" } else { "dormido_lazy" };
+    let caps = string_slice_to_json_items(&m.capacidades);
+    let allow = string_slice_to_json_items(&m.puede_llamar);
+    let deny = string_slice_to_json_items(&m.no_puede_llamar);
     format!(
-        "{{\"nombre\":{},\"tipo\":{},\"lazy\":{},\"sandbox\":{},\"z\":{},\"recurso\":{},\"modo\":{},\"activo\":{},\"estado\":{}}}",
+        "{{\"nombre\":{},\"tipo\":{},\"lazy\":{},\"sandbox\":{},\"z\":{},\"recurso\":{},\"modo\":{},\"activo\":{},\"estado\":{},\"hash\":{},\"capacidades\":[{}],\"puede_llamar\":[{}],\"no_puede_llamar\":[{}],\"restringido\":{}}}",
         json_string(&m.nombre),
         json_string(&m.tipo),
         m.lazy,
@@ -230,6 +397,83 @@ fn modulo_item_to_json(m: &ModuloItem) -> String {
         opt_json_string(&m.modo),
         m.activo,
         json_string(estado),
+        opt_json_string(&m.hash),
+        caps,
+        allow,
+        deny,
+        m.restringido,
+    )
+}
+
+fn telemetria_destino_to_json(d: &TelemetriaDestino) -> String {
+    format!(
+        "{{\"url\":{},\"protocolo\":{},\"firma\":{}}}",
+        json_string(&d.url),
+        json_string(&d.protocolo),
+        opt_json_string(&d.firma),
+    )
+}
+
+fn telemetria_dato_to_json(d: &DatoPermitido) -> String {
+    format!(
+        "{{\"nombre\":{},\"tipo\":{},\"rango\":{}}}",
+        json_string(&d.nombre),
+        json_string(&d.tipo),
+        opt_json_string(&d.rango),
+    )
+}
+
+fn telemetria_whitelist_to_json(w: &TelemetriaWhitelistEntry) -> String {
+    format!(
+        "{{\"dato\":{},\"destino\":{},\"protocolo\":{}}}",
+        json_string(&w.dato),
+        json_string(&w.destino),
+        json_string(&w.protocolo),
+    )
+}
+
+fn telemetria_to_json(t: &TelemetriaBlock) -> String {
+    let destinos = t
+        .destinos
+        .iter()
+        .map(telemetria_destino_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let datos_permitidos = t
+        .datos_permitidos
+        .iter()
+        .map(telemetria_dato_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let datos_prohibidos = string_slice_to_json_items(&t.datos_prohibidos);
+    let whitelist = t
+        .whitelist
+        .iter()
+        .map(telemetria_whitelist_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"proposito\":{},\"destinos\":[{}],\"datos_permitidos\":[{}],\"datos_prohibidos\":[{}],\"frecuencia\":{},\"retencion\":{},\"consentimiento\":{},\"whitelist\":[{}]}}",
+        json_string(&t.proposito),
+        destinos,
+        datos_permitidos,
+        datos_prohibidos,
+        json_string(&t.frecuencia),
+        json_string(&t.retencion),
+        json_string(&t.consentimiento),
+        whitelist,
+    )
+}
+
+fn telemetria_log_to_json(entry: &TelemetriaLogEntry) -> String {
+    format!(
+        "{{\"modulo\":{},\"dato\":{},\"destino\":{},\"protocolo\":{},\"permitido\":{},\"motivo\":{}}}",
+        json_string(&entry.modulo),
+        json_string(&entry.dato),
+        json_string(&entry.destino),
+        json_string(&entry.protocolo),
+        entry.permitido,
+        json_string(&entry.motivo),
     )
 }
 
@@ -289,6 +533,333 @@ fn layout_section_to_json(sec: &LayoutSection) -> String {
         json_string(&sec.name),
         sec.is_leaf,
         layout_sections_to_json(&sec.children),
+    )
+}
+
+fn wind_rose_slot_name(slot: WindRoseSlot) -> &'static str {
+    match slot {
+        WindRoseSlot::North => "North",
+        WindRoseSlot::NorthSub => "NorthSub",
+        WindRoseSlot::West => "West",
+        WindRoseSlot::WestTotal => "WestTotal",
+        WindRoseSlot::Center => "Center",
+        WindRoseSlot::East => "East",
+        WindRoseSlot::South => "South",
+    }
+}
+
+fn air_scale_to_json(scale: AirScale) -> String {
+    match scale {
+        AirScale::Zero => "{\"kind\":\"Zero\"}".to_string(),
+        AirScale::One => "{\"kind\":\"One\"}".to_string(),
+        AirScale::Two => "{\"kind\":\"Two\"}".to_string(),
+        AirScale::Explicit(v) => format!("{{\"kind\":\"Explicit\",\"value\":{}}}", v),
+    }
+}
+
+fn ui_modifier_to_json(m: &UiModifier) -> String {
+    let val = opt_json_string(&m.value);
+    let num = match m.numeric_value {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"key\":{},\"value\":{},\"numericValue\":{}}}",
+        json_string(&m.key),
+        val,
+        num
+    )
+}
+
+fn ui_content_item_to_json(item: &UiContentItem) -> String {
+    match item {
+        UiContentItem::Air { scale, dashes } => format!(
+            "{{\"kind\":\"Air\",\"scale\":{},\"dashes\":{}}}",
+            air_scale_to_json(*scale),
+            dashes
+        ),
+        UiContentItem::Text(t) => format!("{{\"kind\":\"Text\",\"text\":{}}}", json_string(t)),
+        UiContentItem::Widget {
+            label,
+            options,
+            modifiers,
+        } => {
+            let opts = options
+                .iter()
+                .map(|o| json_string(o))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mods = modifiers
+                .iter()
+                .map(ui_modifier_to_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"kind\":\"Widget\",\"label\":{},\"options\":[{}],\"modifiers\":[{}]}}",
+                json_string(label),
+                opts,
+                mods
+            )
+        }
+        UiContentItem::SlotRef(s) => {
+            format!(
+                "{{\"kind\":\"SlotRef\",\"slot\":{}}}",
+                json_string(wind_rose_slot_name(*s))
+            )
+        }
+        UiContentItem::Group(inner) => {
+            let items = inner
+                .iter()
+                .map(ui_content_item_to_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{\"kind\":\"Group\",\"items\":[{}]}}", items)
+        }
+    }
+}
+
+fn ui_content_to_json(c: &UiContent) -> String {
+    let items = c
+        .items
+        .iter()
+        .map(ui_content_item_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mods = c
+        .modifiers
+        .iter()
+        .map(ui_modifier_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"raw\":{},\"items\":[{}],\"modifiers\":[{}]}}",
+        json_string(&c.raw),
+        items,
+        mods
+    )
+}
+
+fn opt_ui_content_to_json(c: &Option<UiContent>) -> String {
+    match c {
+        Some(v) => ui_content_to_json(v),
+        None => "null".to_string(),
+    }
+}
+
+fn wind_rose_to_json(wr: &WindRoseLayout) -> String {
+    let declared = wr
+        .declared_slots
+        .iter()
+        .map(|s| json_string(wind_rose_slot_name(*s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"north\":{},\"northSub\":{},\"west\":{},\"westTotal\":{},\"center\":{},\"east\":{},\"south\":{},\"declaredSlots\":[{}]}}",
+        opt_ui_content_to_json(&wr.north),
+        opt_ui_content_to_json(&wr.north_sub),
+        opt_ui_content_to_json(&wr.west),
+        opt_ui_content_to_json(&wr.west_total),
+        opt_ui_content_to_json(&wr.center),
+        opt_ui_content_to_json(&wr.east),
+        opt_ui_content_to_json(&wr.south),
+        declared
+    )
+}
+
+fn ui_glyph_layout_to_json(gl: &UiGlyphLayout) -> String {
+    let ori = match gl.orientation {
+        UiGlyphOrientation::Vertical => "Vertical",
+        UiGlyphOrientation::Horizontal => "Horizontal",
+    };
+    let cols = match gl.columns {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let items = gl
+        .items
+        .iter()
+        .map(ui_content_item_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mods = gl
+        .modifiers
+        .iter()
+        .map(ui_modifier_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"orientation\":{},\"columns\":{},\"items\":[{}],\"modifiers\":[{}]}}",
+        json_string(ori),
+        cols,
+        items,
+        mods
+    )
+}
+
+fn responsive_mutation_to_json(r: &ResponsiveMutation) -> String {
+    let mods = r
+        .modifiers
+        .iter()
+        .map(ui_modifier_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"sourceSlot\":{},\"condition\":{},\"targetSlot\":{},\"modifiers\":[{}]}}",
+        json_string(wind_rose_slot_name(r.source_slot)),
+        json_string(&r.condition),
+        json_string(wind_rose_slot_name(r.target_slot)),
+        mods
+    )
+}
+
+fn vibe_tokens_to_json(v: &VibeTokens) -> String {
+    format!(
+        "{{\"name\":{},\"bg\":{},\"primary\":{},\"accent\":{},\"text\":{},\"radius\":{},\"blur\":{},\"typography\":{}}}",
+        json_string(&v.name),
+        json_string(&v.bg),
+        json_string(&v.primary),
+        json_string(&v.accent),
+        json_string(&v.text),
+        v.radius,
+        v.blur,
+        json_string(&v.typography)
+    )
+}
+
+fn ui_grid_spec_to_json(g: UiGridSpec) -> String {
+    match g {
+        UiGridSpec::Matrix { columns, rows } => {
+            format!(
+                "{{\"kind\":\"Matrix\",\"columns\":{},\"rows\":{}}}",
+                columns, rows
+            )
+        }
+        UiGridSpec::AutoFit => "{\"kind\":\"AutoFit\"}".to_string(),
+    }
+}
+
+fn ui_section_to_json(sec: &KokoUiSection) -> String {
+    let air_json = match sec.air_scale {
+        Some(s) => air_scale_to_json(s),
+        None => "null".to_string(),
+    };
+    let vibe_json = match &sec.vibe {
+        Some(v) => vibe_tokens_to_json(v),
+        None => "null".to_string(),
+    };
+    let align_json = match sec.align {
+        Some(a) => json_string(a.as_str()),
+        None => "null".to_string(),
+    };
+    let tipo_json = match sec.typography_scale {
+        Some(t) => json_string(t.as_str()),
+        None => "null".to_string(),
+    };
+    let grid_json = match sec.grid {
+        Some(g) => ui_grid_spec_to_json(g),
+        None => "null".to_string(),
+    };
+    let focus_json = opt_json_string(&sec.focus);
+    let active_json = match sec.active {
+        Some(b) => b.to_string(),
+        None => "null".to_string(),
+    };
+    let mods = sec
+        .modifiers
+        .iter()
+        .map(ui_modifier_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let glyphs = sec
+        .glyph_layouts
+        .iter()
+        .map(ui_glyph_layout_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let maps = layout_sections_to_json(&sec.map_sections);
+    let resp = sec
+        .responsive
+        .iter()
+        .map(responsive_mutation_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let children = sec
+        .children
+        .iter()
+        .map(ui_section_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"name\":{},\"windowControls\":{},\"windRose\":{},\"airScale\":{},\"vibe\":{},\"align\":{},\"typographyScale\":{},\"grid\":{},\"focus\":{},\"active\":{},\"modifiers\":[{}],\"glyphLayouts\":[{}],\"mapSections\":[{}],\"responsive\":[{}],\"children\":[{}]}}",
+        json_string(&sec.name),
+        opt_json_string(&sec.window_controls),
+        wind_rose_to_json(&sec.wind_rose),
+        air_json,
+        vibe_json,
+        align_json,
+        tipo_json,
+        grid_json,
+        focus_json,
+        active_json,
+        mods,
+        glyphs,
+        maps,
+        resp,
+        children
+    )
+}
+
+fn koko_theme_to_json(t: &KokoTheme) -> String {
+    let tokens = t
+        .tokens
+        .iter()
+        .map(|(k, v)| format!("[{},{}]", json_string(k), json_string(v)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"essence\":{},\"background\":{},\"primary\":{},\"accent\":{},\"tokens\":[{}]}}",
+        opt_json_string(&t.essence),
+        opt_json_string(&t.background),
+        opt_json_string(&t.primary),
+        opt_json_string(&t.accent),
+        tokens
+    )
+}
+
+fn ui_reference_to_json(r: &UiReference) -> String {
+    format!(
+        "{{\"target\":{},\"section\":{}}}",
+        json_string(&r.target),
+        opt_json_string(&r.section)
+    )
+}
+
+fn ui_tree_to_json(tree: &KokoUiTree) -> String {
+    let sections = tree
+        .sections
+        .iter()
+        .map(ui_section_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let theme = match &tree.theme {
+        Some(t) => koko_theme_to_json(t),
+        None => "null".to_string(),
+    };
+    let resp = tree
+        .responsive
+        .iter()
+        .map(responsive_mutation_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    let refs = tree
+        .references
+        .iter()
+        .map(ui_reference_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"sections\":[{}],\"theme\":{},\"responsive\":[{}],\"references\":[{}]}}",
+        sections, theme, resp, refs
     )
 }
 
@@ -565,5 +1136,72 @@ MODULOS:
             "\"residuo_audio\":\"data:audio/wav;base64,{}\"",
             crate::kscript::ast::encode_base64(wav_bytes)
         )));
+    }
+
+    #[test]
+    fn test_wasm_eval_ui_phase_a_tree() {
+        let src = "RIMA: UiWasmPhaseA\nUi:General\n🗺️[^] [^S] [<|T] [□] [|>] [v] ~aire:12 ~curva:8\n[^]: -Back to start--Nombre de app-\n";
+        let json = evaluate_koko_json(src);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"uiTree\":{\"sections\":[{\"name\":\"General\""));
+        assert!(json.contains("\"airScale\":{\"kind\":\"Explicit\",\"value\":12}"));
+        assert!(json.contains("\"Back to start\""));
+        assert!(json.contains("\"Nombre de app\""));
+    }
+
+    #[test]
+    fn test_wasm_eval_ui_phase_b_vibes_and_modifiers() {
+        let src = "RIMA: UiWasmPhaseB\nUi:Panel\n[^]: -Guardar-Cancelar- ~Amatista ~alinear:centro ~tipo:h1 ~grid:[3x3] ~foco:activo ~activo:true\n";
+        let json = evaluate_koko_json(src);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"vibe\":{\"name\":\"Amatista\",\"bg\":\"#1d1d1b\""));
+        assert!(json.contains("\"align\":\"Centro\""));
+        assert!(json.contains("\"typographyScale\":\"H1\""));
+        assert!(json.contains("\"grid\":{\"kind\":\"Matrix\",\"columns\":3,\"rows\":3}"));
+        assert!(json.contains("\"focus\":\"activo\""));
+        assert!(json.contains("\"active\":true"));
+    }
+
+    #[test]
+    fn test_wasm_eval_recursos_and_capabilities() {
+        let src = include_str!("../../examples/recursos.koko");
+        let json = evaluate_koko_json(src);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains(
+            "\"recursos_declarados\":{\"memoriaMax\":\"128MB\",\"gpuMax\":\"64MB\",\"cpuMax\":\"50%\"}"
+        ));
+
+        let esp32 = RuntimeCapabilities::default().with_max_memory("512KB");
+        let err_json = evaluate_koko_json_with_capabilities(src, None, esp32);
+        assert!(err_json.contains("\"ok\":false"));
+        assert!(err_json.contains("\"stage\":\"eval\""));
+        assert!(err_json.contains(
+            "Recursos insuficientes: el archivo requiere 128MB, el dispositivo tiene 512KB"
+        ));
+    }
+
+    #[test]
+    fn test_wasm_eval_indice_and_historial() {
+        let src = include_str!("../../examples/merkle_tree.koko");
+        let json = evaluate_koko_json(src);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"indice\":{\"modules\":[{\"name\":\"Fondo_Base\""));
+        assert!(json.contains("\"historial\":{\"seeds\":[\"seed_00_fondo_base\""));
+        assert!(json.contains(
+            "\"hash\":\"blake3:50e4913b226b12de1e6c4a8f7c3fea855926cf9ae0ddfc0441435da4c5a94658\""
+        ));
+    }
+
+    #[test]
+    fn test_wasm_eval_banking_secure_capabilities() {
+        let src = include_str!("../../examples/banking_secure.koko");
+        let json = evaluate_koko_json(src);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"capacidades\":[\"datos_receptor:read\"]"));
+        assert!(json.contains("\"puede_llamar\":[\"formulario.render\",\"validar_datos\"]"));
+        assert!(
+            json.contains("\"no_puede_llamar\":[\"huella_digital.scan\",\"transaccion.ejecutar\"]")
+        );
+        assert!(json.contains("\"restringido\":true"));
     }
 }

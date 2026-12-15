@@ -1,0 +1,20 @@
+RIMA: Ayni_Presupuesto_Recursos
+VERSION: "3.0.0";
+AUTOR: "Mariano_Leguiza";
+
+MANIFIESTO: Tipo["app"] | Descripcion["Demo de declaración explícita de recursos (Memoria, GPU y CPU) en Capa 0"] | Icono["cpu"] | Formato["koko-app"];
+RECURSOS: Memoria_Max["128MB"] | GPU_Max["64MB"] | CPU_Max["50%"];
+
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+
+TOPOLOGICOS: Sistema["Ayni"] | Perfil["Ligero"] | Objetivo["Carga instantánea con presupuesto garantizado"];
+RESONANCIA: Vector[0.3500, 0.1800, 0.4200, 0.2000, 0.9600, 0.3000, 0.5280, 0.0500];
+
+Ui:PanelRecursos
+🗺️[^] [□] [v] ~Amatista ~aire:12 ~curva:8
+[^]: -Ayni Runtime--Memoria 128MB--GPU 64MB--CPU- ~alinear:space-between ~tipo:h2
+[□]: Presupuesto_Declarado ~alinear:centro ~foco:activo ~activo:true
+
+PESOS: Topologicos[0.40] | Causales[0.00] | Resonancia[0.60] | Interferencia[0.00];

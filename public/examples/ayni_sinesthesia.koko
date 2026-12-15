@@ -1,0 +1,23 @@
+RIMA: AyniSinesthesiaApp
+
+VERSION: "3.0.0-ayni-sinesthesia";
+AUTOR: "Kokomari Studio";
+
+MANIFIESTO: Tipo["app"] | Descripcion["Demostración de Sinestesia 8D -> CSS con AyniReproductor y AyniChat"] | Icono["sparkles"] | Formato["koko-app"];
+
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+
+TOPOLOGICOS: Nombre["Ayni Sinestesia"] | Paleta["#af9aca"] | Acento["#e94e5a"] | Fondo["#E3E0D2"];
+
+Ui:Reproductor ~componente:Reproductor ~Amatista
+[^]: -Sinestesia 8D en tiempo real--Modulación CSS- ~alinear:centro
+
+Ui:Oraculo ~componente:Chat ~Cósmica
+[^]: -Oráculo Biótico--Consulta 8D- ~alinear:centro
+
+RESONANCIA: Vector[0.5000, 0.3000, 0.6000, 0.2500, 0.9800, 0.7000, 0.5280, 0.1500];
+
+PESOS: Topologicos[0.40] | Causales[0.00] | Resonancia[0.60] | Interferencia[0.00];

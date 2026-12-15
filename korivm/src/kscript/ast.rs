@@ -11,6 +11,7 @@
 //!   resonancia, residuo).
 //! - Cada nodo puede llevar `Span` para mensajes de error precisos.
 
+use crate::kscript::ui_ast::KokoUiSection;
 use std::fmt;
 
 /// Posición en el archivo fuente para mensajes de error.
@@ -642,6 +643,93 @@ pub struct Manifiesto {
     pub codificacion: Option<String>,
 }
 
+/// Presupuesto declarado de recursos en Capa 0 (`RECURSOS:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecursosBlock {
+    pub memoria_max: Option<String>,
+    pub gpu_max: Option<String>,
+    pub cpu_max: Option<String>,
+}
+
+/// Parsea un presupuesto de memoria (`B`, `KB`, `MB`, `GB`, `TB`) a bytes (base 1024).
+pub fn parse_memory_budget_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let suffixes: &[(&str, u64)] = &[
+        ("TIB", 1024u64.pow(4)),
+        ("TB", 1024u64.pow(4)),
+        ("GIB", 1024u64.pow(3)),
+        ("GB", 1024u64.pow(3)),
+        ("MIB", 1024u64.pow(2)),
+        ("MB", 1024u64.pow(2)),
+        ("KIB", 1024),
+        ("KB", 1024),
+        ("B", 1),
+    ];
+    for (suffix, mult) in suffixes {
+        if let Some(prefix) = upper.strip_suffix(suffix) {
+            let num_str = prefix.trim();
+            if num_str.is_empty() {
+                return None;
+            }
+            let val: f64 = num_str.parse().ok()?;
+            if !val.is_finite() || val < 0.0 {
+                return None;
+            }
+            let bytes = val * (*mult as f64);
+            if !bytes.is_finite() || bytes > u64::MAX as f64 {
+                return None;
+            }
+            return Some(bytes.round() as u64);
+        }
+    }
+    None
+}
+
+/// Parsea un límite porcentual de CPU (ej. `"50%"`) en el rango `[0.0, 100.0]`.
+pub fn parse_cpu_percent(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let num_str = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if num_str.is_empty() {
+        return None;
+    }
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+        return None;
+    }
+    Some(val)
+}
+
+/// Formatea un tamaño en bytes a etiqueta compacta (`"512KB"`, `"128MB"`, `"2GB"`).
+pub fn format_bytes_human(bytes: u64) -> String {
+    const TB: u64 = 1024 * 1024 * 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    const MB: u64 = 1024 * 1024;
+    const KB: u64 = 1024;
+
+    if bytes == 0 {
+        return "0B".to_string();
+    }
+    for (unit, label) in [(TB, "TB"), (GB, "GB"), (MB, "MB"), (KB, "KB")] {
+        if bytes >= unit {
+            if bytes % unit == 0 {
+                return format!("{}{}", bytes / unit, label);
+            }
+            let val = bytes as f64 / unit as f64;
+            let formatted = format!("{:.1}", val);
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            return format!("{}{}", trimmed, label);
+        }
+    }
+    format!("{}B", bytes)
+}
+
 /// Sello criptográfico post-cuántico en Capa 0 (`FIRMA`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FirmaBlock {
@@ -662,7 +750,216 @@ pub struct CapaItem {
     pub recurso: String,
 }
 
-/// Módulo independiente con soporte Lazy Loading y Sandbox:
+/// Entrada individual de un módulo en el Merkle DAG (`INDICE:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModuleEntry {
+    pub name: String,
+    pub hash: String,
+    pub size_bytes: u64,
+    pub deps: Vec<String>,
+    pub capacidades: Vec<String>,
+    pub puede_llamar: Vec<String>,
+    pub no_puede_llamar: Vec<String>,
+}
+
+/// Índice Merkle DAG de módulos en Capa 0 (`INDICE:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexBlock {
+    pub modules: Vec<ModuleEntry>,
+}
+
+/// Cambio individual dentro de un `SEED:` (diff entre dos hashes BLAKE3 de un módulo).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SeedChange {
+    pub module: String,
+    pub hash_old: String,
+    pub hash_new: String,
+    pub patch: String,
+}
+
+/// Seed verificable y aplicable (delta update incremental firmado con ML-DSA-44).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Seed {
+    pub id: Option<String>,
+    pub target: String,
+    pub before_root: String,
+    pub after_root: String,
+    pub changes: Vec<SeedChange>,
+    pub firma: Option<FirmaBlock>,
+    pub changelog: String,
+}
+
+/// Historial de seeds aplicados en la evolución del archivo (`HISTORIAL:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistorialBlock {
+    pub seeds: Vec<String>,
+    pub seed_entries: Vec<Seed>,
+}
+
+/// Calcula el hash BLAKE3 canónico de un módulo a partir de su recurso sin decodificarlo.
+pub fn compute_module_hash(recurso: &str) -> String {
+    format!("blake3:{}", blake3::hash(recurso.as_bytes()).to_hex())
+}
+
+/// Normaliza un hash BLAKE3 devolviendo el hex en minúsculas sin prefijo `blake3:`.
+pub fn normalize_blake3_hash(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed
+        .strip_prefix("blake3:")
+        .unwrap_or(&trimmed)
+        .to_string()
+}
+
+/// Normaliza un hash BLAKE3 garantizando el prefijo `blake3:` si no está vacío.
+pub fn normalize_blake3_prefixed(raw: &str) -> String {
+    let hex = normalize_blake3_hash(raw);
+    if hex.is_empty() {
+        String::new()
+    } else {
+        format!("blake3:{}", hex)
+    }
+}
+
+/// Calcula el hash raíz BLAKE3 canónico de un `IndexBlock` completo (ordenado por nombre).
+pub fn compute_indice_root(indice: &IndexBlock) -> String {
+    let mut entries: Vec<&ModuleEntry> = indice.modules.iter().collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let canonical = entries
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "{}={}|deps:[{}]",
+                entry.name,
+                normalize_blake3_hash(&entry.hash),
+                entry.deps.join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("blake3:{}", blake3::hash(canonical.as_bytes()).to_hex())
+}
+
+/// Construye el payload canónico determinista de un `Seed` para firma y verificación ML-DSA-44.
+pub fn canonical_seed_payload(seed: &Seed) -> String {
+    let mut lines = Vec::with_capacity(7 + seed.changes.len());
+    lines.push("SEED_V1".to_string());
+    lines.push(format!("id:{}", seed.id.as_deref().unwrap_or("")));
+    lines.push(format!(
+        "target:{}",
+        normalize_blake3_prefixed(&seed.target)
+    ));
+    lines.push(format!(
+        "before_root:{}",
+        normalize_blake3_prefixed(&seed.before_root)
+    ));
+    lines.push(format!(
+        "after_root:{}",
+        normalize_blake3_prefixed(&seed.after_root)
+    ));
+    lines.push(format!("changelog:{}", seed.changelog));
+    lines.push(format!("changes:{}", seed.changes.len()));
+    for c in &seed.changes {
+        lines.push(format!(
+            "change:{}|{}|{}|{}",
+            c.module,
+            normalize_blake3_prefixed(&c.hash_old),
+            normalize_blake3_prefixed(&c.hash_new),
+            c.patch
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Llamada declarativa entre módulos sujeta a verificación de capacidades (`LLAMAR:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModuleCallExpr {
+    pub module: String,
+    pub action: String,
+    pub required_capability: Option<String>,
+}
+
+/// Destino declarado para telemetría (`DESTINOS:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelemetriaDestino {
+    pub url: String,
+    pub protocolo: String,
+    pub firma: Option<String>,
+}
+
+/// Dato permitido declarado en un bloque `TELEMETRIA:` (`DATOS_PERMITIDOS:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DatoPermitido {
+    pub nombre: String,
+    pub tipo: String,
+    pub rango: Option<String>,
+}
+
+/// Entrada generada de whitelist `(dato, destino)` para enforcement de red.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelemetriaWhitelistEntry {
+    pub dato: String,
+    pub destino: String,
+    pub protocolo: String,
+}
+
+/// Bloque declarativo de telemetría en Capa 0 (`TELEMETRIA:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelemetriaBlock {
+    pub proposito: String,
+    pub destinos: Vec<TelemetriaDestino>,
+    pub datos_permitidos: Vec<DatoPermitido>,
+    pub datos_prohibidos: Vec<String>,
+    pub frecuencia: String,
+    pub retencion: String,
+    pub consentimiento: String,
+    pub whitelist: Vec<TelemetriaWhitelistEntry>,
+}
+
+/// Entrada de auditoría del tráfico de telemetría en tiempo de ejecución (`historial_telemetria`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelemetriaLogEntry {
+    pub modulo: String,
+    pub dato: String,
+    pub destino: String,
+    pub protocolo: String,
+    pub permitido: bool,
+    pub motivo: String,
+}
+
+/// Construye la whitelist `(dato, destino, protocolo)` excluyendo cualquier dato prohibido.
+pub fn build_telemetria_whitelist(
+    destinos: &[TelemetriaDestino],
+    datos_permitidos: &[DatoPermitido],
+    datos_prohibidos: &[String],
+) -> Vec<TelemetriaWhitelistEntry> {
+    let mut whitelist = Vec::new();
+    for dato in datos_permitidos {
+        let dato_name = dato.nombre.trim();
+        if dato_name.is_empty() {
+            continue;
+        }
+        let is_prohibited = datos_prohibidos
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(dato_name));
+        if is_prohibited {
+            continue;
+        }
+        for dest in destinos {
+            let url = dest.url.trim();
+            if url.is_empty() {
+                continue;
+            }
+            whitelist.push(TelemetriaWhitelistEntry {
+                dato: dato_name.to_string(),
+                destino: url.to_string(),
+                protocolo: dest.protocolo.trim().to_string(),
+            });
+        }
+    }
+    whitelist
+}
+
+/// Módulo independiente con soporte Lazy Loading, Sandbox y Capabilities (E.2):
 /// MODULO: Nombre["Mapa_3D"] | Tipo["3d"] | Lazy[true] | Sandbox[true] | Z[0] | Recurso["..."]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuloItem {
@@ -674,6 +971,11 @@ pub struct ModuloItem {
     pub recurso: String,
     pub modo: Option<String>,
     pub activo: bool,
+    pub hash: Option<String>,
+    pub capacidades: Vec<String>,
+    pub puede_llamar: Vec<String>,
+    pub no_puede_llamar: Vec<String>,
+    pub restringido: bool,
 }
 
 /// Item topológico de la Capa 1: `Nombre[Hello World]`
@@ -779,10 +1081,22 @@ pub enum StatementKind {
     Firma(FirmaBlock),
     /// `MANIFIESTO: Tipo["image"] | Descripcion["..."] | Icono["..."] | Formato["png"]`
     Manifiesto(Manifiesto),
+    /// `INDICE: modulo[nombre] = hash | size:NKB | deps:[a,b,c]`
+    Index(IndexBlock),
+    /// `HISTORIAL: Seed1 | Seed2 | ...` o bloques `SEED:`
+    Historial(HistorialBlock),
+    /// `SEED: Target[...] | Before_Root[...] | After_Root[...] | ...`
+    Seed(Seed),
+    /// `TELEMETRIA: Proposito[...] | Destinos: ... | Datos_Permitidos: ...`
+    Telemetria(TelemetriaBlock),
+    /// `RECURSOS: Memoria_Max["128MB"] | GPU_Max["64MB"] | CPU_Max["50%"]`
+    Recursos(RecursosBlock),
     /// `COMPOSICION: CAPA: Nombre["..."] | Z[0] | Modo["normal"] | Opacidad[1.0] | Recurso["..."]`
     Composicion(Vec<CapaItem>),
     /// `MODULOS: MODULO: Nombre["..."] | Tipo["3d"] | Lazy[true] | Sandbox[true] | Z[0] | Recurso["..."]`
     Modulos(Vec<ModuloItem>),
+    /// `LLAMAR: modulo -> accion` (verificación declarativa de capacidades entre módulos)
+    ModuleCall(ModuleCallExpr),
     /// `INVARIANT: Etica >= 0.85`
     Invariant(InvariantExpr),
     /// `FRECUENCIAS: 174 | 285 | ...`
@@ -817,6 +1131,10 @@ pub enum StatementKind {
     // ---- Koko v2.0 — Pesos ----
     /// `PESOS: Topologicos[0.30] | Causales[0.0] | ...`
     Weights(WeightsBlock),
+
+    // ---- Koko v2.0 — UI / K-CSS (Fase A) ----
+    /// `Ui:<Nombre>` con Rosa de los Vientos, Aire por guiones y layouts visuales.
+    UiSection(Box<KokoUiSection>),
 }
 
 /// Un statement con su span.

@@ -1,0 +1,24 @@
+RIMA: BankingSecureFlow
+VERSION: "2.0.0"
+AUTOR: "Kokomari Studio"
+MANIFIESTO: Tipo["modulos"] | Descripcion["Flujo bancario aislado por capacidades (confirmacion -> huella -> transaccion exitosa)"] | Formato["koko"];
+INDICE:
+    modulo[confirmacion_transaccion] = blake3:7e3b9944b537ea1713b268c150e516205a41a9774fbefe475238c888a5792f81 | size:2KB | deps:[];
+    modulo[huella_digital] = blake3:8ab19b31b46f5d0a059084d7f3a9880c5d5de4464fe5af916839c5e93bffc130 | size:3KB | deps:[confirmacion_transaccion];
+    modulo[transaccion_exitosa] = blake3:af41013b52a53cd982c1feac08d1dcab9302e4621ccb23946791dceb59994c97 | size:2KB | deps:[huella_digital];
+HISTORIAL: Seeds["seed_00_banking_ui", "seed_01_biometria", "seed_02_ledger_commit"];
+INVARIANT: Etica >= 0.85
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963
+
+MODULOS:
+    MODULO: Nombre["confirmacion_transaccion"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[0] | Recurso["banking:confirmacion_transaccion_v1"] | CAPACIDADES: [datos_receptor:read] | PUEDE_LLAMAR: [formulario.render, validar_datos] | NO_PUEDE_LLAMAR: [huella_digital.scan, transaccion.ejecutar];
+    MODULO: Nombre["huella_digital"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[1] | Recurso["banking:huella_digital_v1"] | CAPACIDADES: [biometria:read] | PUEDE_LLAMAR: [sensor_huella.leer] | NO_PUEDE_LLAMAR: [datos_receptor.read, transaccion.ejecutar];
+    MODULO: Nombre["transaccion_exitosa"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[2] | Recurso["banking:transaccion_exitosa_v1"] | CAPACIDADES: [ledger:write, recibo:read] | PUEDE_LLAMAR: [banco.commit, recibo.emitir] | NO_PUEDE_LLAMAR: [sensor_huella.leer];
+
+LLAMAR: confirmacion_transaccion -> formulario.render | Capacidad[datos_receptor:read];
+LLAMAR: huella_digital -> sensor_huella.leer | Capacidad[biometria:read];
+LLAMAR: transaccion_exitosa -> banco.commit | Capacidad[ledger:write];
+
+TOPOLOGICOS: Nombre["Banking Secure Flow"] | Seguridad["Capability-Based-E2"]
+RESONANCIA: Vector[0.40, 0.25, 0.50, 0.20, 0.96, 0.15, 0.528, 0.05]
+PESOS: Topologicos[0.35] | Causales[0.00] | Resonancia[0.65] | Interferencia[0.00]

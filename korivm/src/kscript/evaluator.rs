@@ -9,6 +9,7 @@
 use crate::kscript::ast::*;
 use crate::kscript::dictionary::KScriptDictionary;
 use crate::kscript::parser::Parser;
+use crate::kscript::ui_ast::{KokoUiSection, KokoUiTree};
 use fips204::ml_dsa_44::{self, PK_LEN, SIG_LEN};
 use fips204::traits::{SerDes, Verifier};
 use std::collections::{HashMap, HashSet};
@@ -65,6 +66,47 @@ pub enum EvalError {
     ReferenceNotFound {
         archivo: String,
     },
+    InsufficientResources {
+        required: String,
+        available: String,
+    },
+    IndexModuleNotFound {
+        name: String,
+    },
+    IndexHashMismatch {
+        name: String,
+        expected: String,
+        actual: String,
+    },
+    IndexDependencyNotFound {
+        module: String,
+        dep: String,
+    },
+    IndexCycleDetected {
+        module: String,
+    },
+    CapabilityDenied {
+        module: String,
+        capability: String,
+    },
+    CallNotAllowed {
+        module: String,
+        action: String,
+    },
+    ExplicitlyForbidden {
+        module: String,
+        action: String,
+    },
+    TelemetryRequired {
+        modulo: String,
+        action: String,
+    },
+    TelemetryViolation {
+        modulo: String,
+        dato: String,
+        destino: String,
+        motivo: String,
+    },
     NotImplemented {
         verb: String,
         subject: String,
@@ -118,6 +160,68 @@ impl fmt::Display for EvalError {
             EvalError::ReferenceNotFound { archivo } => {
                 write!(f, "referencia a Design System no encontrada: '{}'", archivo)
             }
+            EvalError::InsufficientResources {
+                required,
+                available,
+            } => write!(
+                f,
+                "Recursos insuficientes: el archivo requiere {}, el dispositivo tiene {}",
+                required, available
+            ),
+            EvalError::IndexModuleNotFound { name } => write!(
+                f,
+                "módulo '{}' declarado en INDICE no existe en el archivo",
+                name
+            ),
+            EvalError::IndexHashMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "hash BLAKE3 de módulo '{}' no coincide con INDICE (esperado {}, obtenido {})",
+                name, expected, actual
+            ),
+            EvalError::IndexDependencyNotFound { module, dep } => write!(
+                f,
+                "dependencia '{}' del módulo '{}' en INDICE no existe",
+                dep, module
+            ),
+            EvalError::IndexCycleDetected { module } => write!(
+                f,
+                "ciclo detectado en grafo de dependencias INDICE en módulo '{}'",
+                module
+            ),
+            EvalError::CapabilityDenied { module, capability } => write!(
+                f,
+                "capacidad '{}' denegada para el módulo '{}'",
+                capability, module
+            ),
+            EvalError::CallNotAllowed { module, action } => write!(
+                f,
+                "llamada '{}' no permitida para el módulo '{}' (ausente en PUEDE_LLAMAR)",
+                action, module
+            ),
+            EvalError::ExplicitlyForbidden { module, action } => write!(
+                f,
+                "llamada '{}' explícitamente prohibida para el módulo '{}' (NO_PUEDE_LLAMAR)",
+                action, module
+            ),
+            EvalError::TelemetryRequired { modulo, action } => write!(
+                f,
+                "red bloqueada para módulo '{}': el archivo no declara bloque TELEMETRIA para '{}'",
+                modulo, action
+            ),
+            EvalError::TelemetryViolation {
+                modulo,
+                dato,
+                destino,
+                motivo,
+            } => write!(
+                f,
+                "violación de telemetría en '{}': dato '{}' -> '{}' ({})",
+                modulo, dato, destino, motivo
+            ),
             EvalError::NotImplemented { verb, subject } => write!(
                 f,
                 "verbo '{}' sobre sujeto '{}' no implementado en MVP",
@@ -178,12 +282,28 @@ pub struct ExecutionContext {
     pub variables: HashMap<String, Value>,
     /// Secciones de layout resueltas desde `🗺️[...]` o `•|` / `•-`.
     pub layout: Vec<LayoutSection>,
+    /// Secciones UI declarativas (`Ui:<Nombre>`) de Fase A.
+    pub ui_sections: Vec<KokoUiSection>,
     /// Manifiesto semántico opcional en Capa 0.
     pub manifiesto: Option<Manifiesto>,
+    /// Índice Merkle DAG de módulos leído en Capa 0 (`INDICE:`).
+    pub indice: IndexBlock,
+    /// Historial de seeds aplicados en el archivo (`HISTORIAL:`).
+    pub historial: Option<HistorialBlock>,
+    /// Presupuesto de recursos declarado en Capa 0 (`RECURSOS:`).
+    pub recursos_declarados: Option<RecursosBlock>,
+    /// Capacidades declaradas del dispositivo/runtime para validar `RECURSOS:`.
+    pub runtime_capabilities: RuntimeCapabilities,
     /// Capas de composición gráfica (COMPOSICION).
     pub composicion: Vec<CapaItem>,
     /// Módulos independientes con Lazy Loading y Sandbox (MODULOS / MODULO).
     pub modulos: Vec<ModuloItem>,
+    /// Llamadas declarativas entre módulos (`LLAMAR:`) registradas para validación E.2.
+    pub module_calls: Vec<ModuleCallExpr>,
+    /// Bloque declarativo de telemetría en Capa 0 (`TELEMETRIA:`).
+    pub telemetria: Option<TelemetriaBlock>,
+    /// Historial de intentos permitidos y bloqueados de telemetría.
+    pub historial_telemetria: Vec<TelemetriaLogEntry>,
     /// Bloque FIRMA estructurado en Capa 0.
     pub firma: Option<FirmaBlock>,
     pub firma_count: usize,
@@ -215,9 +335,54 @@ pub struct CompressionStats {
     pub ratio_pct: f64,
 }
 
+/// Capacidades declaradas del dispositivo / runtime para validar presupuestos `RECURSOS:`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RuntimeCapabilities {
+    pub max_memory_bytes: Option<u64>,
+    pub max_memory_label: Option<String>,
+    pub max_gpu_bytes: Option<u64>,
+    pub max_gpu_label: Option<String>,
+    pub max_cpu_percent: Option<f64>,
+}
+
+impl RuntimeCapabilities {
+    pub fn with_max_memory(mut self, label: impl Into<String>) -> Self {
+        let raw = label.into();
+        if let Some(bytes) = parse_memory_budget_bytes(&raw) {
+            self.max_memory_bytes = Some(bytes);
+            self.max_memory_label = Some(raw.trim().to_string());
+        }
+        self
+    }
+
+    pub fn with_max_memory_bytes(mut self, bytes: u64) -> Self {
+        self.max_memory_bytes = Some(bytes);
+        self.max_memory_label = Some(format_bytes_human(bytes));
+        self
+    }
+
+    pub fn with_max_gpu(mut self, label: impl Into<String>) -> Self {
+        let raw = label.into();
+        if let Some(bytes) = parse_memory_budget_bytes(&raw) {
+            self.max_gpu_bytes = Some(bytes);
+            self.max_gpu_label = Some(raw.trim().to_string());
+        }
+        self
+    }
+
+    pub fn with_max_cpu_percent(mut self, pct: f64) -> Self {
+        self.max_cpu_percent = Some(pct);
+        self
+    }
+}
+
 impl ExecutionContext {
     pub fn new() -> Self {
         let mut references_registry = HashMap::new();
+        references_registry.insert(
+            "ayni_master_brand.koko".to_string(),
+            DEFAULT_MASTER_BRAND_KOKO.to_string(),
+        );
         references_registry.insert(
             "master_brand.koko".to_string(),
             DEFAULT_MASTER_BRAND_KOKO.to_string(),
@@ -243,9 +408,17 @@ impl ExecutionContext {
             visited_refs: HashSet::new(),
             variables: HashMap::new(),
             layout: Vec::new(),
+            ui_sections: Vec::new(),
             manifiesto: None,
+            indice: IndexBlock::default(),
+            historial: None,
+            recursos_declarados: None,
+            runtime_capabilities: RuntimeCapabilities::default(),
             composicion: Vec::new(),
             modulos: Vec::new(),
+            module_calls: Vec::new(),
+            telemetria: None,
+            historial_telemetria: Vec::new(),
             firma: None,
             firma_count: 0,
             firma_verificada: false,
@@ -376,9 +549,15 @@ pub struct EvaluationResult {
     pub topology: HashMap<String, Parametro>,
     pub weights: Option<WeightsBlock>,
     pub layout: Vec<LayoutSection>,
+    pub ui_tree: Option<KokoUiTree>,
     pub manifiesto: Option<Manifiesto>,
+    pub indice: IndexBlock,
+    pub historial: Option<HistorialBlock>,
+    pub recursos_declarados: Option<RecursosBlock>,
     pub composicion: Vec<CapaItem>,
     pub modulos: Vec<ModuloItem>,
+    pub telemetria: Option<TelemetriaBlock>,
+    pub historial_telemetria: Vec<TelemetriaLogEntry>,
     pub referencia: Option<ReferenciaResult>,
     pub referencias: Vec<ReferenciaResult>,
     pub snapshot_count: usize,
@@ -425,12 +604,43 @@ impl Evaluator {
         Ok(Self::context_to_result(&ctx))
     }
 
+    /// Ejecuta un AST `Rima` validando presupuestos `RECURSOS:` contra capacidades del dispositivo.
+    pub fn evaluate_with_capabilities(
+        rima: &Rima,
+        expected_public_key: Option<&[u8]>,
+        references: Option<&HashMap<String, String>>,
+        capabilities: RuntimeCapabilities,
+    ) -> Result<EvaluationResult, EvalError> {
+        let ctx = Self::evaluate_to_context_with_capabilities(
+            rima,
+            expected_public_key,
+            references,
+            capabilities,
+        )?;
+        Ok(Self::context_to_result(&ctx))
+    }
+
     pub fn evaluate_to_context(
         rima: &Rima,
         expected_public_key: Option<&[u8]>,
         references: Option<&HashMap<String, String>>,
     ) -> Result<ExecutionContext, EvalError> {
+        Self::evaluate_to_context_with_capabilities(
+            rima,
+            expected_public_key,
+            references,
+            RuntimeCapabilities::default(),
+        )
+    }
+
+    pub fn evaluate_to_context_with_capabilities(
+        rima: &Rima,
+        expected_public_key: Option<&[u8]>,
+        references: Option<&HashMap<String, String>>,
+        capabilities: RuntimeCapabilities,
+    ) -> Result<ExecutionContext, EvalError> {
         let mut ctx = ExecutionContext::new();
+        ctx.runtime_capabilities = capabilities;
         if let Some(refs) = references {
             for (k, v) in refs {
                 ctx.references_registry.insert(k.clone(), v.clone());
@@ -440,12 +650,23 @@ impl Evaluator {
             }
         }
 
+        // Fase 0: leer INDICE primero (Merkle DAG) antes de ejecutar el resto
+        for stmt in &rima.statements {
+            if let StatementKind::Index(idx) = &stmt.node {
+                ctx.indice.modules.extend(idx.modules.clone());
+                ctx.log(format!("indice: {} módulos indexados", idx.modules.len()));
+            }
+        }
+
         // Fase 1: procesar statements declarativos y comandos
         for stmt in &rima.statements {
             Self::execute_statement(&mut ctx, stmt)?;
         }
 
-        // Fase 2: validar invariantes constitucionales, Manifiesto <-> Residuo y FIRMA post-cuántica
+        // Fase 2: validar presupuestos RECURSOS, INDICE, capacidades, invariantes, Manifiesto y FIRMA
+        Self::validate_recursos(&ctx)?;
+        Self::validate_indice(&ctx)?;
+        Self::validate_module_calls(&mut ctx)?;
         Self::validate_invariants(&ctx)?;
         Self::validate_manifiesto(&ctx)?;
         Self::validate_firma(rima, &mut ctx, expected_public_key)?;
@@ -486,9 +707,19 @@ impl Evaluator {
             topology: ctx.topology.clone(),
             weights: ctx.weights.clone(),
             layout: ctx.layout.clone(),
+            ui_tree: if ctx.ui_sections.is_empty() {
+                None
+            } else {
+                Some(KokoUiTree::from_sections(ctx.ui_sections.clone()))
+            },
             manifiesto: ctx.manifiesto.clone(),
+            indice: ctx.indice.clone(),
+            historial: ctx.historial.clone(),
+            recursos_declarados: ctx.recursos_declarados.clone(),
             composicion: ctx.composicion.clone(),
             modulos: ctx.modulos.clone(),
+            telemetria: ctx.telemetria.clone(),
+            historial_telemetria: ctx.historial_telemetria.clone(),
             referencia: ctx.referencia.clone(),
             referencias: ctx.referencias.clone(),
             snapshot_count: ctx.snapshots.len(),
@@ -506,6 +737,40 @@ impl Evaluator {
 
     pub fn rollback(ctx: &mut ExecutionContext) -> bool {
         ctx.rollback()
+    }
+
+    /// Verifica en runtime si `module_name` tiene permiso para ejecutar `action`
+    /// y la capacidad `required_capability` dentro de un `ExecutionContext`.
+    /// Si el módulo no declara restricciones (`!restringido`), pasa sin restricciones.
+    pub fn authorize_module_action(
+        ctx: &ExecutionContext,
+        module_name: &str,
+        required_capability: Option<&str>,
+        action: &str,
+    ) -> Result<(), EvalError> {
+        authorize_module_policy(
+            &ctx.modulos,
+            &ctx.indice,
+            module_name,
+            required_capability,
+            action,
+        )
+    }
+
+    /// Verifica en runtime permisos y capacidades sobre un `EvaluationResult`.
+    pub fn authorize_module_action_result(
+        res: &EvaluationResult,
+        module_name: &str,
+        required_capability: Option<&str>,
+        action: &str,
+    ) -> Result<(), EvalError> {
+        authorize_module_policy(
+            &res.modulos,
+            &res.indice,
+            module_name,
+            required_capability,
+            action,
+        )
     }
 
     // ---- Dispatcher ----
@@ -570,6 +835,67 @@ impl Evaluator {
                     m.tipo.as_deref().unwrap_or("none")
                 ));
             }
+            StatementKind::Index(_) => {
+                // Ya indexado en Fase 0 antes de ejecutar los statements.
+            }
+            StatementKind::Historial(h) => {
+                let target = ctx.historial.get_or_insert_with(HistorialBlock::default);
+                target.seeds.extend(h.seeds.clone());
+                target.seed_entries.extend(h.seed_entries.clone());
+                ctx.log(format!(
+                    "historial: {} seeds ({} aplicables)",
+                    h.seeds.len(),
+                    h.seed_entries.len()
+                ));
+            }
+            StatementKind::Seed(seed) => {
+                let target = ctx.historial.get_or_insert_with(HistorialBlock::default);
+                let label = seed
+                    .id
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| seed.after_root.clone());
+                if !label.is_empty() {
+                    target.seeds.push(label);
+                }
+                target.seed_entries.push(seed.clone());
+                ctx.log(format!(
+                    "seed declarado: {}",
+                    seed.id.as_deref().unwrap_or(&seed.after_root)
+                ));
+            }
+            StatementKind::Recursos(r) => {
+                let target = ctx
+                    .recursos_declarados
+                    .get_or_insert_with(RecursosBlock::default);
+                if r.memoria_max.is_some() {
+                    target.memoria_max = r.memoria_max.clone();
+                }
+                if r.gpu_max.is_some() {
+                    target.gpu_max = r.gpu_max.clone();
+                }
+                if r.cpu_max.is_some() {
+                    target.cpu_max = r.cpu_max.clone();
+                }
+                if let Some(ref v) = r.memoria_max {
+                    ctx.variables
+                        .insert("recursos_memoria_max".into(), Value::String(v.clone()));
+                }
+                if let Some(ref v) = r.gpu_max {
+                    ctx.variables
+                        .insert("recursos_gpu_max".into(), Value::String(v.clone()));
+                }
+                if let Some(ref v) = r.cpu_max {
+                    ctx.variables
+                        .insert("recursos_cpu_max".into(), Value::String(v.clone()));
+                }
+                ctx.log(format!(
+                    "recursos: mem={}, gpu={}, cpu={}",
+                    r.memoria_max.as_deref().unwrap_or("none"),
+                    r.gpu_max.as_deref().unwrap_or("none"),
+                    r.cpu_max.as_deref().unwrap_or("none")
+                ));
+            }
             StatementKind::Composicion(capas) => {
                 ctx.composicion.extend(capas.clone());
                 ctx.composicion.sort_by_key(|c| c.z);
@@ -579,6 +905,14 @@ impl Evaluator {
                 for m in mods {
                     let mut item = m.clone();
                     item.activo = !item.lazy;
+                    if let Some(entry) = ctx.indice.modules.iter().find(|e| e.name == item.nombre) {
+                        merge_unique_strings(&mut item.capacidades, &entry.capacidades);
+                        merge_unique_strings(&mut item.puede_llamar, &entry.puede_llamar);
+                        merge_unique_strings(&mut item.no_puede_llamar, &entry.no_puede_llamar);
+                    }
+                    item.restringido = !item.capacidades.is_empty()
+                        || !item.puede_llamar.is_empty()
+                        || !item.no_puede_llamar.is_empty();
                     ctx.modulos.push(item);
                 }
                 ctx.modulos.sort_by_key(|m| m.z);
@@ -591,6 +925,76 @@ impl Evaluator {
                     active_count,
                     lazy_count,
                     sandbox_count
+                ));
+            }
+            StatementKind::Telemetria(t) => {
+                let target = ctx.telemetria.get_or_insert_with(TelemetriaBlock::default);
+                if !t.proposito.trim().is_empty() {
+                    target.proposito = t.proposito.clone();
+                }
+                if !t.frecuencia.trim().is_empty() {
+                    target.frecuencia = t.frecuencia.clone();
+                }
+                if !t.retencion.trim().is_empty() {
+                    target.retencion = t.retencion.clone();
+                }
+                if !t.consentimiento.trim().is_empty() {
+                    target.consentimiento = t.consentimiento.clone();
+                }
+                for dest in &t.destinos {
+                    if !target
+                        .destinos
+                        .iter()
+                        .any(|d| d.url == dest.url && d.protocolo == dest.protocolo)
+                    {
+                        target.destinos.push(dest.clone());
+                    }
+                }
+                for dato in &t.datos_permitidos {
+                    if !target
+                        .datos_permitidos
+                        .iter()
+                        .any(|d| d.nombre.eq_ignore_ascii_case(&dato.nombre))
+                    {
+                        target.datos_permitidos.push(dato.clone());
+                    }
+                }
+                merge_unique_strings(&mut target.datos_prohibidos, &t.datos_prohibidos);
+                target.whitelist = build_telemetria_whitelist(
+                    &target.destinos,
+                    &target.datos_permitidos,
+                    &target.datos_prohibidos,
+                );
+                if !target.proposito.is_empty() {
+                    ctx.variables.insert(
+                        "telemetria_proposito".into(),
+                        Value::String(target.proposito.clone()),
+                    );
+                }
+                if !target.frecuencia.is_empty() {
+                    ctx.variables.insert(
+                        "telemetria_frecuencia".into(),
+                        Value::String(target.frecuencia.clone()),
+                    );
+                }
+                if !target.retencion.is_empty() {
+                    ctx.variables.insert(
+                        "telemetria_retencion".into(),
+                        Value::String(target.retencion.clone()),
+                    );
+                }
+                if !target.consentimiento.is_empty() {
+                    ctx.variables.insert(
+                        "telemetria_consentimiento".into(),
+                        Value::String(target.consentimiento.clone()),
+                    );
+                }
+                let dest_len = target.destinos.len();
+                let datos_len = target.datos_permitidos.len();
+                let whitelist_len = target.whitelist.len();
+                ctx.log(format!(
+                    "telemetria: {} destinos, {} datos permitidos, {} whitelist",
+                    dest_len, datos_len, whitelist_len
                 ));
             }
             StatementKind::Invariant(inv) => {
@@ -1086,6 +1490,17 @@ impl Evaluator {
                 }
                 let names: Vec<&str> = map.sections.iter().map(|s| s.name.as_str()).collect();
                 ctx.log(format!("layout map ejecutado: [{}]", names.join(" / ")));
+            }
+            StatementKind::UiSection(section) => {
+                ctx.ui_sections.push(section.as_ref().clone());
+                ctx.log(format!(
+                    "ui section '{}': {} slots",
+                    section.name,
+                    section.wind_rose.declared_slots.len()
+                ));
+            }
+            StatementKind::ModuleCall(call) => {
+                ctx.module_calls.push(call.clone());
             }
             StatementKind::Comment(_) => {
                 // Ignorar
@@ -1835,6 +2250,322 @@ impl Evaluator {
         Ok(())
     }
 
+    fn validate_recursos(ctx: &ExecutionContext) -> Result<(), EvalError> {
+        let Some(ref res) = ctx.recursos_declarados else {
+            return Ok(());
+        };
+        let caps = &ctx.runtime_capabilities;
+
+        if let (Some(req_label), Some(avail_bytes)) = (&res.memoria_max, caps.max_memory_bytes) {
+            let req_bytes = parse_memory_budget_bytes(req_label).unwrap_or(0);
+            if req_bytes > avail_bytes {
+                let avail_label = caps
+                    .max_memory_label
+                    .clone()
+                    .unwrap_or_else(|| format_bytes_human(avail_bytes));
+                return Err(EvalError::InsufficientResources {
+                    required: req_label.clone(),
+                    available: avail_label,
+                });
+            }
+        }
+
+        if let (Some(req_label), Some(avail_bytes)) = (&res.gpu_max, caps.max_gpu_bytes) {
+            let req_bytes = parse_memory_budget_bytes(req_label).unwrap_or(0);
+            if req_bytes > avail_bytes {
+                let avail_label = caps
+                    .max_gpu_label
+                    .clone()
+                    .unwrap_or_else(|| format_bytes_human(avail_bytes));
+                return Err(EvalError::InsufficientResources {
+                    required: req_label.clone(),
+                    available: avail_label,
+                });
+            }
+        }
+
+        if let (Some(req_label), Some(avail_pct)) = (&res.cpu_max, caps.max_cpu_percent) {
+            let req_pct = parse_cpu_percent(req_label).unwrap_or(0.0);
+            if req_pct > avail_pct {
+                let avail_str = format!("{}%", avail_pct);
+                return Err(EvalError::InsufficientResources {
+                    required: req_label.clone(),
+                    available: avail_str,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate_indice(ctx: &ExecutionContext) -> Result<(), EvalError> {
+        if ctx.indice.modules.is_empty() {
+            return Ok(());
+        }
+
+        let mut mod_map: HashMap<&str, &ModuloItem> = HashMap::new();
+        for m in &ctx.modulos {
+            mod_map.insert(m.nombre.as_str(), m);
+        }
+
+        let mut index_names: HashSet<&str> = HashSet::new();
+        let mut deps_map: HashMap<&str, &[String]> = HashMap::new();
+        for entry in &ctx.indice.modules {
+            index_names.insert(entry.name.as_str());
+            deps_map.insert(entry.name.as_str(), entry.deps.as_slice());
+        }
+
+        for entry in &ctx.indice.modules {
+            let Some(m) = mod_map.get(entry.name.as_str()) else {
+                return Err(EvalError::IndexModuleNotFound {
+                    name: entry.name.clone(),
+                });
+            };
+
+            let actual = m
+                .hash
+                .clone()
+                .unwrap_or_else(|| compute_module_hash(&m.recurso));
+            let expected_norm = normalize_blake3_hash(&entry.hash);
+            let actual_norm = normalize_blake3_hash(&actual);
+            if expected_norm.is_empty() || expected_norm != actual_norm {
+                return Err(EvalError::IndexHashMismatch {
+                    name: entry.name.clone(),
+                    expected: entry.hash.clone(),
+                    actual,
+                });
+            }
+
+            for dep in &entry.deps {
+                let dep_str = dep.as_str();
+                if !index_names.contains(dep_str) && !mod_map.contains_key(dep_str) {
+                    return Err(EvalError::IndexDependencyNotFound {
+                        module: entry.name.clone(),
+                        dep: dep.clone(),
+                    });
+                }
+            }
+        }
+
+        // Detectar ciclos en el DAG mediante DFS de 3 colores (0=no visitado, 1=visitando, 2=listo)
+        let mut state: HashMap<&str, u8> = HashMap::new();
+        for entry in &ctx.indice.modules {
+            Self::dfs_indice_cycle(entry.name.as_str(), &deps_map, &mut state)?;
+        }
+
+        Ok(())
+    }
+
+    fn dfs_indice_cycle<'a>(
+        node: &'a str,
+        deps_map: &HashMap<&'a str, &'a [String]>,
+        state: &mut HashMap<&'a str, u8>,
+    ) -> Result<(), EvalError> {
+        match state.get(node).copied().unwrap_or(0) {
+            1 => {
+                return Err(EvalError::IndexCycleDetected {
+                    module: node.to_string(),
+                });
+            }
+            2 => return Ok(()),
+            _ => {}
+        }
+
+        state.insert(node, 1);
+        if let Some(deps) = deps_map.get(node) {
+            for dep in *deps {
+                Self::dfs_indice_cycle(dep.as_str(), deps_map, state)?;
+            }
+        }
+        state.insert(node, 2);
+        Ok(())
+    }
+
+    fn validate_module_calls(ctx: &mut ExecutionContext) -> Result<(), EvalError> {
+        let calls = ctx.module_calls.clone();
+        for call in calls {
+            Self::authorize_module_action(
+                ctx,
+                &call.module,
+                call.required_capability.as_deref(),
+                &call.action,
+            )?;
+            if is_network_module_action(&call.action) {
+                let (dato, destino, protocolo) = parse_network_call_target(
+                    &call.action,
+                    call.required_capability.as_deref(),
+                    ctx.telemetria.as_ref(),
+                );
+                let telemetria = ctx.telemetria.clone();
+                Self::authorize_network_request(
+                    telemetria.as_ref(),
+                    &call.module,
+                    &dato,
+                    &destino,
+                    &protocolo,
+                    None,
+                    &mut ctx.historial_telemetria,
+                )?;
+            }
+            ctx.log(format!(
+                "llamar: {} -> {} autorizado",
+                call.module, call.action
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforce de la política declarativa `TELEMETRIA:` sobre cualquier solicitud de red.
+    /// Si el archivo no declara `TELEMETRIA:` o la solicitud viola la whitelist/prohibidos/rango,
+    /// registra el bloqueo en `historial_telemetria` y retorna `Err(EvalError)`.
+    pub fn authorize_network_request(
+        telemetria: Option<&TelemetriaBlock>,
+        modulo: &str,
+        dato: &str,
+        destino: &str,
+        protocolo: &str,
+        valor_num: Option<f64>,
+        historial_log: &mut Vec<TelemetriaLogEntry>,
+    ) -> Result<(), EvalError> {
+        let mod_clean = if modulo.trim().is_empty() {
+            "runtime"
+        } else {
+            modulo.trim()
+        };
+        let dato_clean = dato.trim();
+        let dest_clean = destino.trim();
+        let proto_clean = protocolo.trim();
+
+        let Some(policy) = telemetria else {
+            let motivo = format!(
+                "el archivo .koko no declara bloque TELEMETRIA para '{}'",
+                if dest_clean.is_empty() {
+                    dato_clean
+                } else {
+                    dest_clean
+                }
+            );
+            historial_log.push(TelemetriaLogEntry {
+                modulo: mod_clean.to_string(),
+                dato: dato_clean.to_string(),
+                destino: dest_clean.to_string(),
+                protocolo: proto_clean.to_string(),
+                permitido: false,
+                motivo,
+            });
+            return Err(EvalError::TelemetryRequired {
+                modulo: mod_clean.to_string(),
+                action: if dest_clean.is_empty() {
+                    dato_clean.to_string()
+                } else {
+                    dest_clean.to_string()
+                },
+            });
+        };
+
+        let mut push_blocked = |motivo: &str| {
+            historial_log.push(TelemetriaLogEntry {
+                modulo: mod_clean.to_string(),
+                dato: dato_clean.to_string(),
+                destino: dest_clean.to_string(),
+                protocolo: proto_clean.to_string(),
+                permitido: false,
+                motivo: motivo.to_string(),
+            });
+            Err(EvalError::TelemetryViolation {
+                modulo: mod_clean.to_string(),
+                dato: dato_clean.to_string(),
+                destino: dest_clean.to_string(),
+                motivo: motivo.to_string(),
+            })
+        };
+
+        if policy
+            .datos_prohibidos
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(dato_clean))
+        {
+            return push_blocked("Dato prohibido explícitamente en DATOS_PROHIBIDOS");
+        }
+
+        if dest_clean.is_empty() {
+            return push_blocked("Destino vacío no autorizado en TELEMETRIA.DESTINOS");
+        }
+
+        let matching_entries: Vec<&TelemetriaWhitelistEntry> = policy
+            .whitelist
+            .iter()
+            .filter(|w| telemetry_destination_matches(&w.destino, dest_clean))
+            .collect();
+
+        if matching_entries.is_empty() {
+            return push_blocked("Destino no autorizado en TELEMETRIA.DESTINOS");
+        }
+
+        let entry_opt = if dato_clean.is_empty() {
+            matching_entries
+                .iter()
+                .copied()
+                .find(|w| telemetry_protocol_matches(&w.protocolo, proto_clean, dest_clean))
+        } else {
+            matching_entries
+                .iter()
+                .copied()
+                .find(|w| w.dato.trim().eq_ignore_ascii_case(dato_clean))
+        };
+
+        let Some(matched) = entry_opt else {
+            return if dato_clean.is_empty() {
+                push_blocked("Protocolo no autorizado para el destino declarado")
+            } else {
+                push_blocked("Dato no autorizado en TELEMETRIA.DATOS_PERMITIDOS")
+            };
+        };
+
+        if !telemetry_protocol_matches(&matched.protocolo, proto_clean, dest_clean) {
+            return push_blocked(&format!(
+                "Protocolo '{}' incompatible con '{}'",
+                proto_clean, matched.protocolo
+            ));
+        }
+
+        if let Some(num) = valor_num {
+            if let Some(dato_spec) = policy
+                .datos_permitidos
+                .iter()
+                .find(|d| d.nombre.trim().eq_ignore_ascii_case(dato_clean))
+            {
+                if let Some(ref rango_raw) = dato_spec.rango {
+                    if !telemetry_value_in_range(num, rango_raw) {
+                        return push_blocked(&format!(
+                            "Valor {} fuera de rango permitido '{}'",
+                            num, rango_raw
+                        ));
+                    }
+                }
+            }
+        }
+
+        historial_log.push(TelemetriaLogEntry {
+            modulo: mod_clean.to_string(),
+            dato: if dato_clean.is_empty() {
+                matched.dato.clone()
+            } else {
+                dato_clean.to_string()
+            },
+            destino: dest_clean.to_string(),
+            protocolo: if proto_clean.is_empty() {
+                matched.protocolo.clone()
+            } else {
+                proto_clean.to_string()
+            },
+            permitido: true,
+            motivo: "Whitelist TELEMETRIA verificada".to_string(),
+        });
+
+        Ok(())
+    }
+
     // ---- Helpers ----
 
     fn param_to_value(p: &Parametro) -> Value {
@@ -1891,6 +2622,713 @@ fn normalize_solfeggio(hz: f64) -> f64 {
         })
         .map(|(_, v)| *v)
         .unwrap_or(0.5)
+}
+
+// ============================================================================
+// FASE E.4: SEEDS APLICABLES (DELTA UPDATES INCREMENTALES)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedError {
+    SignatureInvalid(String),
+    TargetMismatch {
+        expected: String,
+        actual: String,
+    },
+    BeforeRootMismatch {
+        expected: String,
+        actual: String,
+    },
+    ModuleNotFound(String),
+    ModuleHashMismatch {
+        module: String,
+        expected: String,
+        actual: String,
+    },
+    PatchHashMismatch {
+        module: String,
+        expected: String,
+        actual: String,
+    },
+    AfterRootMismatch {
+        expected: String,
+        actual: String,
+    },
+    Parse(String),
+}
+
+impl fmt::Display for SeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SeedError::SignatureInvalid(reason) => {
+                write!(f, "SignatureInvalid: firma del seed inválida ({})", reason)
+            }
+            SeedError::TargetMismatch { expected, actual } => write!(
+                f,
+                "TargetMismatch: el seed apunta al target '{}', pero el .koko actual es '{}'",
+                expected, actual
+            ),
+            SeedError::BeforeRootMismatch { expected, actual } => write!(
+                f,
+                "BeforeRootMismatch: before_root esperado '{}', raíz actual '{}'",
+                expected, actual
+            ),
+            SeedError::ModuleNotFound(name) => write!(
+                f,
+                "ModuleNotFound: módulo '{}' no existe en el .koko actual",
+                name
+            ),
+            SeedError::ModuleHashMismatch {
+                module,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "ModuleHashMismatch: módulo '{}' tiene hash '{}' pero el seed esperaba '{}'",
+                module, actual, expected
+            ),
+            SeedError::PatchHashMismatch {
+                module,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "PatchHashMismatch: patch para '{}' produce hash '{}' distinto de '{}'",
+                module, actual, expected
+            ),
+            SeedError::AfterRootMismatch { expected, actual } => write!(
+                f,
+                "AfterRootMismatch: after_root esperado '{}', resultado recalculado '{}'",
+                expected, actual
+            ),
+            SeedError::Parse(msg) => write!(f, "Parse: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for SeedError {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Koko {
+    pub rima: Rima,
+    pub indice: IndexBlock,
+    pub modulos: Vec<ModuloItem>,
+    pub historial: HistorialBlock,
+    pub root_hash: String,
+    pub origin_root: Option<String>,
+}
+
+impl Koko {
+    pub fn from_source(source: &str) -> Result<Self, SeedError> {
+        let rima = Parser::parse(source).map_err(|e| SeedError::Parse(e.to_string()))?;
+        Ok(Self::from_rima(&rima))
+    }
+
+    pub fn from_rima(rima: &Rima) -> Self {
+        let mut indice = IndexBlock::default();
+        let mut modulos = Vec::new();
+        let mut historial = HistorialBlock::default();
+
+        for stmt in &rima.statements {
+            match &stmt.node {
+                StatementKind::Index(idx) => {
+                    indice.modules.extend(idx.modules.clone());
+                }
+                StatementKind::Modulos(mods) => {
+                    modulos.extend(mods.clone());
+                }
+                StatementKind::Historial(h) => {
+                    historial.seeds.extend(h.seeds.clone());
+                    historial.seed_entries.extend(h.seed_entries.clone());
+                }
+                StatementKind::Seed(seed) => {
+                    if let Some(ref id) = seed.id {
+                        if !id.is_empty() {
+                            historial.seeds.push(id.clone());
+                        }
+                    }
+                    historial.seed_entries.push(seed.clone());
+                }
+                _ => {}
+            }
+        }
+
+        if indice.modules.is_empty() && !modulos.is_empty() {
+            for m in &modulos {
+                indice.modules.push(ModuleEntry {
+                    name: m.nombre.clone(),
+                    hash: m
+                        .hash
+                        .clone()
+                        .unwrap_or_else(|| compute_module_hash(&m.recurso)),
+                    size_bytes: m.recurso.len() as u64,
+                    deps: Vec::new(),
+                    capacidades: m.capacidades.clone(),
+                    puede_llamar: m.puede_llamar.clone(),
+                    no_puede_llamar: m.no_puede_llamar.clone(),
+                });
+            }
+        }
+
+        let root_hash = compute_indice_root(&indice);
+        Self {
+            rima: rima.clone(),
+            indice,
+            modulos,
+            historial,
+            root_hash,
+            origin_root: None,
+        }
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root_hash
+    }
+
+    pub fn evaluate(&self) -> Result<EvaluationResult, EvalError> {
+        Evaluator::evaluate(&self.rima)
+    }
+}
+
+pub fn verify_seed_signature(
+    seed: &Seed,
+    expected_public_key: Option<&[u8]>,
+) -> Result<bool, SeedError> {
+    let Some(ref firma) = seed.firma else {
+        if expected_public_key.is_some() {
+            return Err(SeedError::SignatureInvalid(
+                "falta bloque FIRMA en el seed".into(),
+            ));
+        }
+        return Ok(false);
+    };
+
+    if !firma.algoritmo.trim().eq_ignore_ascii_case("ML-DSA-44") {
+        return Err(SeedError::SignatureInvalid(format!(
+            "algoritmo no soportado: '{}'",
+            firma.algoritmo
+        )));
+    }
+
+    let payload = canonical_seed_payload(seed);
+    let declared_hash_raw = firma
+        .hash
+        .as_deref()
+        .ok_or_else(|| SeedError::SignatureInvalid("falta campo Hash en firma del seed".into()))?
+        .trim();
+
+    let declared_hex = declared_hash_raw
+        .strip_prefix("blake3:")
+        .or_else(|| {
+            if declared_hash_raw.len() >= 7
+                && declared_hash_raw[..7].eq_ignore_ascii_case("blake3:")
+            {
+                Some(&declared_hash_raw[7..])
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            SeedError::SignatureInvalid("Hash de firma debe usar prefijo blake3:".into())
+        })?;
+
+    if declared_hex.len() != 64 || !declared_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(SeedError::SignatureInvalid(
+            "formato de hash BLAKE3 inválido".into(),
+        ));
+    }
+
+    let computed_hex = blake3::hash(payload.as_bytes()).to_hex().to_string();
+    if !declared_hex.eq_ignore_ascii_case(&computed_hex) {
+        return Err(SeedError::SignatureInvalid(
+            "hash BLAKE3 del seed no coincide con el payload".into(),
+        ));
+    }
+
+    let sello_b64 = firma
+        .sello
+        .as_deref()
+        .ok_or_else(|| SeedError::SignatureInvalid("falta campo Sello en firma del seed".into()))?;
+    let sig_bytes = decode_base64(sello_b64)
+        .map_err(|_| SeedError::SignatureInvalid("Sello Base64 malformado".into()))?;
+    let sig_arr: [u8; SIG_LEN] = sig_bytes
+        .try_into()
+        .map_err(|_| SeedError::SignatureInvalid("longitud de firma ML-DSA-44 inválida".into()))?;
+
+    let pk_bytes: Vec<u8> = if let Some(ref pk_b64) = firma.public_key {
+        let decoded_pk = decode_base64(pk_b64)
+            .map_err(|_| SeedError::SignatureInvalid("PublicKey Base64 malformada".into()))?;
+        if let Some(expected_pk) = expected_public_key {
+            if decoded_pk.as_slice() != expected_pk {
+                return Err(SeedError::SignatureInvalid(
+                    "PublicKey embebida no coincide con la llave esperada".into(),
+                ));
+            }
+        }
+        decoded_pk
+    } else if let Some(expected_pk) = expected_public_key {
+        expected_pk.to_vec()
+    } else {
+        return Err(SeedError::SignatureInvalid(
+            "falta PublicKey para verificar el Sello del seed".into(),
+        ));
+    };
+
+    let pk_arr: [u8; PK_LEN] = pk_bytes.try_into().map_err(|_| {
+        SeedError::SignatureInvalid("longitud de llave pública ML-DSA-44 inválida".into())
+    })?;
+    let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr)
+        .map_err(|_| SeedError::SignatureInvalid("llave pública ML-DSA-44 inválida".into()))?;
+
+    if !pk.verify(payload.as_bytes(), &sig_arr, b"") {
+        return Err(SeedError::SignatureInvalid(
+            "firma ML-DSA-44 inválida".into(),
+        ));
+    }
+
+    Ok(true)
+}
+
+pub fn aplicar_seed(koko_actual: &Koko, seed: &Seed) -> Result<Koko, SeedError> {
+    aplicar_seed_with_public_key(koko_actual, seed, None)
+}
+
+pub fn aplicar_seed_with_public_key(
+    koko_actual: &Koko,
+    seed: &Seed,
+    expected_public_key: Option<&[u8]>,
+) -> Result<Koko, SeedError> {
+    // 1. Verificar firma del autor del seed (si está firmado o se exige PK)
+    verify_seed_signature(seed, expected_public_key)?;
+
+    // 2. Verificar target y before_root contra el hash actual del .koko
+    let actual_root = compute_indice_root(&koko_actual.indice);
+    let actual_root_norm = normalize_blake3_hash(&actual_root);
+
+    if !seed.target.trim().is_empty() {
+        let target_norm = normalize_blake3_hash(&seed.target);
+        let origin_matches = koko_actual
+            .origin_root
+            .as_deref()
+            .is_some_and(|orig| normalize_blake3_hash(orig) == target_norm);
+        if !origin_matches && target_norm != actual_root_norm {
+            return Err(SeedError::TargetMismatch {
+                expected: seed.target.clone(),
+                actual: koko_actual
+                    .origin_root
+                    .clone()
+                    .unwrap_or_else(|| actual_root.clone()),
+            });
+        }
+    }
+
+    let before_norm = normalize_blake3_hash(&seed.before_root);
+    if before_norm.is_empty() || before_norm != actual_root_norm {
+        return Err(SeedError::BeforeRootMismatch {
+            expected: seed.before_root.clone(),
+            actual: actual_root,
+        });
+    }
+
+    // 3. Reemplazar cada módulo modificado y 4. Recalcular hash BLAKE3
+    let mut new_indice = koko_actual.indice.clone();
+    let mut new_modulos = koko_actual.modulos.clone();
+
+    for change in &seed.changes {
+        let mod_pos = new_modulos.iter().position(|m| m.nombre == change.module);
+        let idx_pos = new_indice
+            .modules
+            .iter()
+            .position(|e| e.name == change.module);
+
+        if mod_pos.is_none() && idx_pos.is_none() {
+            return Err(SeedError::ModuleNotFound(change.module.clone()));
+        }
+
+        let current_hash = idx_pos
+            .map(|i| new_indice.modules[i].hash.clone())
+            .or_else(|| {
+                mod_pos.map(|i| {
+                    new_modulos[i]
+                        .hash
+                        .clone()
+                        .unwrap_or_else(|| compute_module_hash(&new_modulos[i].recurso))
+                })
+            })
+            .unwrap_or_default();
+
+        if !change.hash_old.trim().is_empty()
+            && normalize_blake3_hash(&change.hash_old) != normalize_blake3_hash(&current_hash)
+        {
+            return Err(SeedError::ModuleHashMismatch {
+                module: change.module.clone(),
+                expected: change.hash_old.clone(),
+                actual: current_hash,
+            });
+        }
+
+        let new_hash = compute_module_hash(&change.patch);
+        if !change.hash_new.trim().is_empty()
+            && normalize_blake3_hash(&change.hash_new) != normalize_blake3_hash(&new_hash)
+        {
+            return Err(SeedError::PatchHashMismatch {
+                module: change.module.clone(),
+                expected: change.hash_new.clone(),
+                actual: new_hash,
+            });
+        }
+
+        if let Some(mi) = mod_pos {
+            new_modulos[mi].recurso = change.patch.clone();
+            new_modulos[mi].hash = Some(new_hash.clone());
+        }
+        if let Some(ii) = idx_pos {
+            new_indice.modules[ii].hash = new_hash;
+            new_indice.modules[ii].size_bytes = change.patch.len() as u64;
+        }
+    }
+
+    // 5. Recalcular el hash del INDICE completo
+    let new_root = compute_indice_root(&new_indice);
+
+    // 6. Verificar que el resultado tiene seed.after_root
+    let after_norm = normalize_blake3_hash(&seed.after_root);
+    if after_norm.is_empty() || after_norm != normalize_blake3_hash(&new_root) {
+        return Err(SeedError::AfterRootMismatch {
+            expected: seed.after_root.clone(),
+            actual: new_root,
+        });
+    }
+
+    // 7. Sincronizar AST Rima e HistorialBlock
+    let mut new_rima = koko_actual.rima.clone();
+    let mut updated_indice_stmt = false;
+    for stmt in &mut new_rima.statements {
+        match &mut stmt.node {
+            StatementKind::Index(idx) if !updated_indice_stmt => {
+                *idx = new_indice.clone();
+                updated_indice_stmt = true;
+            }
+            StatementKind::Modulos(mods) => {
+                for m in mods.iter_mut() {
+                    if let Some(updated) = new_modulos.iter().find(|nm| nm.nombre == m.nombre) {
+                        *m = updated.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut new_historial = koko_actual.historial.clone();
+    let seed_label = seed
+        .id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| seed.after_root.clone());
+    if !seed_label.is_empty() && !new_historial.seeds.iter().any(|s| s == &seed_label) {
+        new_historial.seeds.push(seed_label);
+    }
+    let already_recorded = new_historial.seed_entries.iter().any(|existing| {
+        normalize_blake3_hash(&existing.before_root) == before_norm
+            && normalize_blake3_hash(&existing.after_root) == after_norm
+    });
+    if !already_recorded {
+        new_historial.seed_entries.push(seed.clone());
+    }
+
+    Ok(Koko {
+        rima: new_rima,
+        indice: new_indice,
+        modulos: new_modulos,
+        historial: new_historial,
+        root_hash: new_root,
+        origin_root: koko_actual.origin_root.clone().or(Some(actual_root)),
+    })
+}
+
+fn normalize_blake3_hash(raw: &str) -> String {
+    crate::kscript::ast::normalize_blake3_hash(raw)
+}
+
+fn merge_unique_strings(target: &mut Vec<String>, extra: &[String]) {
+    for val in extra {
+        if !target.iter().any(|existing| existing == val) {
+            target.push(val.clone());
+        }
+    }
+}
+
+fn capability_action_matches(pattern: &str, action: &str) -> bool {
+    let p = pattern.trim();
+    let a = action.trim();
+    if p.is_empty() || a.is_empty() {
+        return false;
+    }
+    if p == "*" || p == a {
+        return true;
+    }
+    if let Some(prefix) = p.strip_suffix(".*") {
+        return a == prefix || (a.starts_with(prefix) && a[prefix.len()..].starts_with('.'));
+    }
+    !p.contains('.') && a.starts_with(p) && a[p.len()..].starts_with('.')
+}
+
+fn capability_matches(declared: &str, required: &str) -> bool {
+    let d = declared.trim();
+    let r = required.trim();
+    if d.is_empty() || r.is_empty() {
+        return false;
+    }
+    if d == "*" || d == r {
+        return true;
+    }
+    if let Some(scope) = d.strip_suffix(":*") {
+        return r == scope || (r.starts_with(scope) && r[scope.len()..].starts_with(':'));
+    }
+    false
+}
+
+fn authorize_module_policy(
+    modulos: &[ModuloItem],
+    indice: &IndexBlock,
+    module_name: &str,
+    required_capability: Option<&str>,
+    action: &str,
+) -> Result<(), EvalError> {
+    let mut capacidades: Vec<String> = Vec::new();
+    let mut puede_llamar: Vec<String> = Vec::new();
+    let mut no_puede_llamar: Vec<String> = Vec::new();
+    let mut restringido = false;
+
+    if let Some(m) = modulos.iter().find(|m| m.nombre == module_name) {
+        merge_unique_strings(&mut capacidades, &m.capacidades);
+        merge_unique_strings(&mut puede_llamar, &m.puede_llamar);
+        merge_unique_strings(&mut no_puede_llamar, &m.no_puede_llamar);
+        restringido |= m.restringido;
+    }
+    if let Some(entry) = indice.modules.iter().find(|e| e.name == module_name) {
+        merge_unique_strings(&mut capacidades, &entry.capacidades);
+        merge_unique_strings(&mut puede_llamar, &entry.puede_llamar);
+        merge_unique_strings(&mut no_puede_llamar, &entry.no_puede_llamar);
+    }
+
+    restringido = restringido
+        || !capacidades.is_empty()
+        || !puede_llamar.is_empty()
+        || !no_puede_llamar.is_empty();
+
+    if !restringido {
+        return Ok(());
+    }
+
+    let action_trimmed = action.trim();
+    if !action_trimmed.is_empty()
+        && no_puede_llamar
+            .iter()
+            .any(|p| capability_action_matches(p, action_trimmed))
+    {
+        return Err(EvalError::ExplicitlyForbidden {
+            module: module_name.to_string(),
+            action: action_trimmed.to_string(),
+        });
+    }
+
+    if let Some(cap) = required_capability {
+        let cap_trimmed = cap.trim();
+        if !cap_trimmed.is_empty()
+            && !capacidades
+                .iter()
+                .any(|d| capability_matches(d, cap_trimmed))
+        {
+            return Err(EvalError::CapabilityDenied {
+                module: module_name.to_string(),
+                capability: cap_trimmed.to_string(),
+            });
+        }
+    }
+
+    if !action_trimmed.is_empty()
+        && !puede_llamar
+            .iter()
+            .any(|p| capability_action_matches(p, action_trimmed))
+    {
+        return Err(EvalError::CallNotAllowed {
+            module: module_name.to_string(),
+            action: action_trimmed.to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+fn is_network_module_action(action: &str) -> bool {
+    let lower = action.trim().to_ascii_lowercase();
+    lower.starts_with("red.")
+        || lower.starts_with("net.")
+        || lower.starts_with("network.")
+        || lower.starts_with("telemetria.")
+        || lower.starts_with("http.")
+        || lower.starts_with("https.")
+        || lower.starts_with("ws.")
+        || lower.starts_with("wss.")
+        || matches!(
+            lower.as_str(),
+            "fetch"
+                | "xhr"
+                | "xmlhttprequest"
+                | "websocket"
+                | "sendbeacon"
+                | "webtransport"
+                | "eventsource"
+        )
+}
+
+fn parse_network_call_target(
+    action: &str,
+    required_capability: Option<&str>,
+    telemetria: Option<&TelemetriaBlock>,
+) -> (String, String, String) {
+    let mut dato = String::new();
+    if let Some(cap) = required_capability {
+        let cap_trim = cap.trim();
+        if let Some((_, rhs)) = cap_trim.split_once(':') {
+            let rhs_trim = rhs.trim();
+            if !rhs_trim.is_empty() && !matches!(rhs_trim, "write" | "read" | "send") {
+                dato = rhs_trim.to_string();
+            }
+        }
+    }
+    if dato.is_empty() {
+        if let Some(t) = telemetria {
+            if let Some(first_dato) = t.datos_permitidos.first() {
+                dato = first_dato.nombre.clone();
+            }
+        }
+    }
+    if dato.is_empty() {
+        dato = action.trim().to_string();
+    }
+
+    let (destino, protocolo) = if let Some(t) = telemetria {
+        if let Some(first_dest) = t.destinos.first() {
+            (first_dest.url.clone(), first_dest.protocolo.clone())
+        } else {
+            (action.trim().to_string(), "HTTPS".to_string())
+        }
+    } else {
+        (action.trim().to_string(), "HTTPS".to_string())
+    };
+
+    (dato, destino, protocolo)
+}
+
+fn normalize_url_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+fn extract_url_host(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let after_scheme = lower
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&lower);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_string())
+    }
+}
+
+fn telemetry_destination_matches(declared_url: &str, requested_url: &str) -> bool {
+    let dec = normalize_url_base(declared_url);
+    let req = normalize_url_base(requested_url);
+    if dec.is_empty() || req.is_empty() {
+        return false;
+    }
+    if dec == "*" || dec == req {
+        return true;
+    }
+    if req.starts_with(&format!("{}/", dec)) {
+        return true;
+    }
+    if let (Some(dec_host), Some(req_host)) = (extract_url_host(&dec), extract_url_host(&req)) {
+        if dec_host == req_host && !dec.contains('/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn telemetry_protocol_matches(declared_proto: &str, requested_proto: &str, url: &str) -> bool {
+    let dec = declared_proto.trim().to_ascii_uppercase();
+    let req = requested_proto.trim().to_ascii_uppercase();
+    if dec.is_empty() || dec == "*" {
+        return true;
+    }
+    let effective_req = if req.is_empty() {
+        let lower_url = url.trim().to_ascii_lowercase();
+        if lower_url.starts_with("wss://") {
+            "WSS".to_string()
+        } else if lower_url.starts_with("ws://") {
+            "WS".to_string()
+        } else if lower_url.starts_with("https://") {
+            "HTTPS".to_string()
+        } else if lower_url.starts_with("http://") {
+            "HTTP".to_string()
+        } else {
+            dec.clone()
+        }
+    } else {
+        req
+    };
+
+    if dec == effective_req {
+        return true;
+    }
+
+    match dec.as_str() {
+        "HTTPS" | "FETCH" | "XHR" | "BEACON" | "EVENTSOURCE" => {
+            matches!(
+                effective_req.as_str(),
+                "HTTPS" | "FETCH" | "XHR" | "BEACON" | "EVENTSOURCE" | "WEBTRANSPORT"
+            )
+        }
+        "HTTP" => matches!(
+            effective_req.as_str(),
+            "HTTP" | "HTTPS" | "FETCH" | "XHR" | "BEACON" | "EVENTSOURCE"
+        ),
+        "WSS" | "WEBSOCKET" => matches!(effective_req.as_str(), "WSS" | "WEBSOCKET"),
+        "WS" => matches!(effective_req.as_str(), "WS" | "WSS" | "WEBSOCKET"),
+        "WEBTRANSPORT" => matches!(effective_req.as_str(), "WEBTRANSPORT" | "HTTPS"),
+        "MQTT/TLS" | "MQTTS" => {
+            matches!(
+                effective_req.as_str(),
+                "MQTT/TLS" | "MQTTS" | "WSS" | "HTTPS"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn telemetry_value_in_range(value: f64, range_spec: &str) -> bool {
+    let clean = range_spec.trim();
+    let Some((min_str, max_str)) = clean.split_once("..") else {
+        return true;
+    };
+    let Ok(min_val) = min_str.trim().parse::<f64>() else {
+        return true;
+    };
+    let Ok(max_val) = max_str.trim().parse::<f64>() else {
+        return true;
+    };
+    value.is_finite() && value >= min_val && value <= max_val
 }
 
 // ============================================================================
@@ -2991,5 +4429,396 @@ COMPOSICION:
         );
         let err_corrupt = eval(&src_corrupt).unwrap_err();
         assert!(matches!(err_corrupt, EvalError::InvalidCompression(_)));
+    }
+
+    #[test]
+    fn test_ui_phase_a_evaluation_builds_ui_tree() {
+        let src = r#"
+RIMA: KokoUIStudio_PhaseA
+Ui:General
+🗺️[^] [^S] [<|T] [□] [|>] [v] ~aire:12 ~curva:8
+
+Ui:Header
+[^]: -Back to start--Nombre de app--Remix-Share-Publish-Bug-Ajustes-
+
+Ui:Mutación
+[<|T] > móvil > [v] ~aire:8
+
+Ui:BarraHerramientas
+•|2: Mover(Mesas) | Selección(Lazo, Varita) | Pincel(Lápiz, Aerógrafo) | Borrador ~hover:iluminar
+"#;
+        let res = eval(src).expect("programa UI Fase A debe evaluar correctamente");
+        let tree = res.ui_tree.expect("debe generar ui_tree");
+        assert_eq!(tree.sections.len(), 4);
+        assert_eq!(tree.sections[0].name, "General");
+        assert_eq!(tree.sections[1].name, "Header");
+        assert_eq!(tree.sections[2].name, "Mutación");
+        assert_eq!(tree.sections[3].name, "BarraHerramientas");
+        assert_eq!(tree.responsive.len(), 1);
+        assert_eq!(tree.responsive[0].condition, "móvil");
+        assert!(res.layout.is_empty());
+    }
+
+    #[test]
+    fn test_ui_phase_b_evaluation_resolves_vibes_and_theme() {
+        let src = r#"
+RIMA: AyniPhaseBEval
+Ui:PanelPrincipal
+[^]: -Inicio-Galería- ~Amatista ~alinear:centro ~tipo:h2 ~grid:[3x3] ~foco:activo ~activo:true
+"#;
+        let res = eval(src).expect("programa UI Fase B debe evaluar correctamente");
+        let tree = res.ui_tree.expect("debe generar ui_tree");
+        let sec = &tree.sections[0];
+        let vibe = sec.vibe.as_ref().expect("vibe debe resolverse");
+        assert_eq!(vibe.name, "Amatista");
+        assert_eq!(vibe.primary, "#af9aca");
+        let theme = tree.theme.expect("ui_tree.theme debe poblarse con la Vibe");
+        assert_eq!(theme.essence.as_deref(), Some("Amatista"));
+        assert_eq!(theme.background.as_deref(), Some("#1d1d1b"));
+    }
+
+    #[test]
+    fn test_recursos_evaluation_and_insufficient_device_rejection() {
+        let src = include_str!("../../../examples/recursos.koko");
+        let rima = Parser::parse(src).expect("examples/recursos.koko debe parsear");
+        let res = Evaluator::evaluate(&rima).expect("sin restricción explícita debe evaluar");
+        let rec = res
+            .recursos_declarados
+            .expect("debe devolver recursos_declarados");
+        assert_eq!(rec.memoria_max.as_deref(), Some("128MB"));
+        assert_eq!(rec.gpu_max.as_deref(), Some("64MB"));
+        assert_eq!(rec.cpu_max.as_deref(), Some("50%"));
+
+        // Dispositivo suficiente (512MB RAM, 256MB GPU, 100% CPU)
+        let ok_caps = RuntimeCapabilities::default()
+            .with_max_memory("512MB")
+            .with_max_gpu("256MB")
+            .with_max_cpu_percent(100.0);
+        let ok_res = Evaluator::evaluate_with_capabilities(&rima, None, None, ok_caps)
+            .expect("dispositivo suficiente debe aprobar");
+        assert!(ok_res.recursos_declarados.is_some());
+
+        // Simular dispositivo con solo 512KB abriendo archivo que requiere 128MB
+        let esp32_caps = RuntimeCapabilities::default().with_max_memory("512KB");
+        let err = Evaluator::evaluate_with_capabilities(&rima, None, None, esp32_caps)
+            .expect_err("dispositivo de 512KB debe rechazar 128MB");
+        assert_eq!(
+            err.to_string(),
+            "Recursos insuficientes: el archivo requiere 128MB, el dispositivo tiene 512KB"
+        );
+    }
+
+    #[test]
+    fn test_indice_merkle_tree_verification_and_errors() {
+        let src = include_str!("../../../examples/merkle_tree.koko");
+        let res = eval(src).expect("examples/merkle_tree.koko debe validar INDICE BLAKE3");
+        assert_eq!(res.indice.modules.len(), 3);
+        assert_eq!(res.modulos.len(), 3);
+        let hist = res.historial.expect("debe tener historial");
+        assert_eq!(
+            hist.seeds,
+            vec![
+                "seed_00_fondo_base",
+                "seed_01_malla_cubo",
+                "seed_02_hud_ayni"
+            ]
+        );
+        assert!(res.history.iter().any(|h| h.starts_with("indice:")));
+
+        // El evaluador debe leer INDICE primero aunque esté después de MODULOS
+        let reordered = format!(
+            "RIMA: Reordered\nMODULOS:\n    MODULO: Nombre[\"A\"] | Tipo[\"app\"] | Lazy[false] | Sandbox[false] | Z[0] | Recurso[\"payload_a\"];\nINDICE:\n    modulo[A] = {} | size:1KB | deps:[];\n",
+            compute_module_hash("payload_a")
+        );
+        let reordered_res = eval(&reordered).expect("INDICE tardío debe validarse");
+        assert!(reordered_res
+            .history
+            .first()
+            .is_some_and(|h| h.starts_with("indice:")));
+
+        // Adulterar un módulo debe fallar con IndexHashMismatch
+        let tampered = src.replace("ui:hud_overlay_v1", "ui:hud_overlay_tampered");
+        let mismatch = eval(&tampered).expect_err("hash distinto debe fallar");
+        assert!(matches!(mismatch, EvalError::IndexHashMismatch { .. }));
+
+        // Módulo faltante debe fallar con IndexModuleNotFound
+        let missing_mod = format!(
+            "RIMA: MissingMod\nINDICE:\n    modulo[Fantasma] = {} | size:1KB | deps:[];\n",
+            compute_module_hash("algo")
+        );
+        let missing_err = eval(&missing_mod).expect_err("módulo ausente debe fallar");
+        assert!(matches!(missing_err, EvalError::IndexModuleNotFound { .. }));
+
+        // Dependencia inexistente debe fallar con IndexDependencyNotFound
+        let missing_dep = format!(
+            "RIMA: MissingDep\nINDICE:\n    modulo[A] = {} | size:1KB | deps:[NoExiste];\nMODULOS:\n    MODULO: Nombre[\"A\"] | Tipo[\"app\"] | Lazy[false] | Sandbox[false] | Z[0] | Recurso[\"a\"];\n",
+            compute_module_hash("a")
+        );
+        let dep_err = eval(&missing_dep).expect_err("dependencia ausente debe fallar");
+        assert!(matches!(dep_err, EvalError::IndexDependencyNotFound { .. }));
+
+        // Ciclo en el DAG debe fallar con IndexCycleDetected
+        let cyclic = format!(
+            "RIMA: CyclicDag\nINDICE:\n    modulo[A] = {} | size:1KB | deps:[B];\n    modulo[B] = {} | size:1KB | deps:[A];\nMODULOS:\n    MODULO: Nombre[\"A\"] | Tipo[\"app\"] | Lazy[false] | Sandbox[false] | Z[0] | Recurso[\"a\"];\n    MODULO: Nombre[\"B\"] | Tipo[\"app\"] | Lazy[false] | Sandbox[false] | Z[1] | Recurso[\"b\"];\n",
+            compute_module_hash("a"),
+            compute_module_hash("b")
+        );
+        let cycle_err = eval(&cyclic).expect_err("ciclo A<->B debe fallar");
+        assert!(matches!(cycle_err, EvalError::IndexCycleDetected { .. }));
+    }
+
+    #[test]
+    fn test_capabilities_banking_flow_and_backward_compatibility() {
+        let src = include_str!("../../../examples/banking_secure.koko");
+        let res = eval(src).expect("examples/banking_secure.koko debe evaluar sin errores");
+        assert_eq!(res.modulos.len(), 3);
+        assert!(res.modulos[0].restringido);
+
+        // Acciones permitidas pasan
+        Evaluator::authorize_module_action_result(
+            &res,
+            "confirmacion_transaccion",
+            Some("datos_receptor:read"),
+            "formulario.render",
+        )
+        .expect("llamada permitida debe aprobar");
+
+        // Ausente en PUEDE_LLAMAR -> CallNotAllowed
+        let not_allowed = Evaluator::authorize_module_action_result(
+            &res,
+            "confirmacion_transaccion",
+            None,
+            "red.enviar",
+        )
+        .expect_err("llamada ausente en PUEDE_LLAMAR debe fallar");
+        assert!(matches!(not_allowed, EvalError::CallNotAllowed { .. }));
+
+        // En NO_PUEDE_LLAMAR -> ExplicitlyForbidden
+        let forbidden = Evaluator::authorize_module_action_result(
+            &res,
+            "confirmacion_transaccion",
+            None,
+            "huella_digital.scan",
+        )
+        .expect_err("llamada en NO_PUEDE_LLAMAR debe fallar");
+        assert!(matches!(forbidden, EvalError::ExplicitlyForbidden { .. }));
+
+        // Capacidad faltante -> CapabilityDenied
+        let cap_denied = Evaluator::authorize_module_action_result(
+            &res,
+            "confirmacion_transaccion",
+            Some("ledger:write"),
+            "formulario.render",
+        )
+        .expect_err("capacidad no declarada debe fallar");
+        assert!(matches!(cap_denied, EvalError::CapabilityDenied { .. }));
+
+        // Declaración LLAMAR inválida falla durante eval()
+        let bad_llamar = format!("{src}\nLLAMAR: huella_digital -> transaccion.ejecutar;\n");
+        let err_llamar = eval(&bad_llamar).expect_err("LLAMAR prohibido debe fallar");
+        assert!(matches!(err_llamar, EvalError::ExplicitlyForbidden { .. }));
+
+        // Retrocompatibilidad: módulo sin capacidades declaradas pasa sin restricciones
+        let legacy = "RIMA: LegacyMod\nMODULOS:\n    MODULO: Nombre[\"Libre\"] | Tipo[\"app\"] | Lazy[false] | Sandbox[true] | Z[0] | Recurso[\"libre\"];\nLLAMAR: Libre -> transaccion.ejecutar | Capacidad[ledger:write];\n";
+        let legacy_res =
+            eval(legacy).expect("módulo sin capacidades debe funcionar sin restricciones");
+        assert!(!legacy_res.modulos[0].restringido);
+    }
+
+    fn sign_seed_deterministic_for_test(seed: &mut Seed, key_seed: [u8; 32]) -> [u8; PK_LEN] {
+        use fips204::traits::{KeyGen, Signer};
+        let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&key_seed);
+        let payload = canonical_seed_payload(seed);
+        let hash_hex = blake3::hash(payload.as_bytes()).to_hex().to_string();
+        let sig = sk
+            .try_sign_with_seed(&[0x33; 32], payload.as_bytes(), b"")
+            .expect("sign_with_seed debe funcionar");
+        let pk_bytes = pk.into_bytes();
+        seed.firma = Some(FirmaBlock {
+            algoritmo: "ML-DSA-44".to_string(),
+            hash: Some(format!("blake3:{}", hash_hex)),
+            sello: Some(encode_base64(&sig)),
+            public_key: Some(encode_base64(&pk_bytes)),
+        });
+        pk_bytes
+    }
+
+    #[test]
+    fn test_fase_e4_aplicar_seed_validation_and_errors() {
+        let hud_v1 = "ui:hud_v1";
+        let cube_v1 = "mesh:cube_v1";
+        let hash_hud_v1 = compute_module_hash(hud_v1);
+        let hash_cube_v1 = compute_module_hash(cube_v1);
+        let base_src = format!(
+            "RIMA: BaseSeedApp\nVERSION: \"2.0.0\"\nINDICE:\n    modulo[HUD] = {} | size:1KB | deps:[];\n    modulo[Cube] = {} | size:2KB | deps:[HUD];\nINVARIANT: Etica >= 0.85\nMODULOS:\n    MODULO: Nombre[\"HUD\"] | Tipo[\"app\"] | Lazy[false] | Sandbox[false] | Z[1] | Recurso[\"{}\"];\n    MODULO: Nombre[\"Cube\"] | Tipo[\"3d\"] | Lazy[true] | Sandbox[false] | Z[0] | Recurso[\"{}\"];\nRESONANCIA: Vector[0.35, 0.20, 0.45, 0.18, 0.95, 0.12, 0.528, 0.08]\n",
+            hash_hud_v1, hash_cube_v1, hud_v1, cube_v1
+        );
+
+        let koko_base = Koko::from_source(&base_src).expect("base .koko válido");
+        let patched_hud = "ui:hud_v2_fixed";
+        let hash_hud_v2 = compute_module_hash(patched_hud);
+
+        let mut expected_idx = koko_base.indice.clone();
+        expected_idx.modules[0].hash = hash_hud_v2.clone();
+        let after_root = compute_indice_root(&expected_idx);
+
+        let mut signed_seed = Seed {
+            id: Some("seed_fix_hud".to_string()),
+            target: koko_base.root().to_string(),
+            before_root: koko_base.root().to_string(),
+            after_root: after_root.clone(),
+            changes: vec![SeedChange {
+                module: "HUD".to_string(),
+                hash_old: hash_hud_v1,
+                hash_new: hash_hud_v2.clone(),
+                patch: patched_hud.to_string(),
+            }],
+            firma: None,
+            changelog: "Aplica hotfix al módulo HUD".to_string(),
+        };
+        let pk_bytes = sign_seed_deterministic_for_test(&mut signed_seed, [0x2a; 32]);
+
+        // 1. Seed firmado aplica y coincide after_root + evalúa limpio
+        let updated = aplicar_seed_with_public_key(&koko_base, &signed_seed, Some(&pk_bytes))
+            .expect("seed válido debe aplicarse");
+        assert_eq!(updated.root(), after_root);
+        assert_eq!(updated.modulos[0].recurso, patched_hud);
+        let eval_res = updated.evaluate().expect("koko actualizado debe evaluar");
+        assert!(eval_res.invariants_preserved);
+        assert_eq!(eval_res.indice.modules[0].hash, hash_hud_v2);
+
+        // 2. before_root equivocado -> BeforeRootMismatch
+        let mut wrong_before = signed_seed.clone();
+        wrong_before.before_root = format!("blake3:{}", "ff".repeat(32));
+        sign_seed_deterministic_for_test(&mut wrong_before, [0x2a; 32]);
+        let before_err = aplicar_seed(&koko_base, &wrong_before)
+            .expect_err("before_root equivocado debe fallar");
+        assert!(matches!(before_err, SeedError::BeforeRootMismatch { .. }));
+
+        // 3. Firma inválida / payload adulterado -> SignatureInvalid
+        let mut tampered_sig = signed_seed.clone();
+        tampered_sig.changelog = "Changelog adulterado".to_string();
+        let sig_err = aplicar_seed(&koko_base, &tampered_sig).expect_err("firma inválida");
+        assert!(matches!(sig_err, SeedError::SignatureInvalid(_)));
+
+        // 4. Target distinto -> TargetMismatch
+        let other_src = format!(
+            "RIMA: OtroKoko\nINDICE:\n    modulo[Audio] = {} | size:1KB | deps:[];\nMODULOS:\n    MODULO: Nombre[\"Audio\"] | Tipo[\"audio\"] | Lazy[false] | Sandbox[false] | Z[0] | Recurso[\"audio:ping\"];\n",
+            compute_module_hash("audio:ping")
+        );
+        let other_koko = Koko::from_source(&other_src).expect("otro koko válido");
+        let target_err = aplicar_seed(&other_koko, &signed_seed)
+            .expect_err("seed para otro .koko debe fallar con TargetMismatch");
+        assert!(matches!(target_err, SeedError::TargetMismatch { .. }));
+    }
+
+    #[test]
+    fn test_fase_e4_examples_seeds_test_sequential() {
+        let src = include_str!("../../../examples/seeds_test.koko");
+        let koko_r0 = Koko::from_source(src).expect("examples/seeds_test.koko debe parsearse");
+        assert_eq!(koko_r0.historial.seed_entries.len(), 2);
+
+        let seed_1 = &koko_r0.historial.seed_entries[0];
+        let seed_2 = &koko_r0.historial.seed_entries[1];
+        assert!(verify_seed_signature(seed_1, None).expect("firma seed 1 válida"));
+        assert!(verify_seed_signature(seed_2, None).expect("firma seed 2 válida"));
+
+        let koko_r1 = aplicar_seed(&koko_r0, seed_1).expect("seed 1 debe aplicar R0 -> R1");
+        assert_eq!(koko_r1.root(), seed_1.after_root);
+        assert_eq!(koko_r1.modulos[2].recurso, "ui:hud_overlay_v2_ayni_fix");
+
+        let koko_r2 = aplicar_seed(&koko_r1, seed_2).expect("seed 2 debe aplicar R1 -> R2");
+        assert_eq!(koko_r2.root(), seed_2.after_root);
+        assert_eq!(
+            koko_r2.modulos[1].recurso,
+            "data:model/gltf-binary;base64,Z2xURgIAAABkAAAASlNPTnsiYXNzZXQiOnsidmVyc2lvbiI6IjIuMCIsImxvZCI6Mn19"
+        );
+
+        let eval_r2 = koko_r2.evaluate().expect("R2 debe evaluar limpio");
+        assert!(eval_r2.invariants_preserved);
+        assert!(eval_r2.poincare_norm < 0.999);
+    }
+
+    #[test]
+    fn test_fase_e5_telemetria_enforcement_and_no_telemetria_rejection() {
+        let src = include_str!("../../../examples/telemetria_test.koko");
+        let res = eval(src).expect("examples/telemetria_test.koko debe evaluar sin errores");
+        let tel = res
+            .telemetria
+            .as_ref()
+            .expect("el resultado debe exponer telemetria");
+        assert_eq!(tel.whitelist.len(), 6);
+        assert_eq!(res.historial_telemetria.len(), 1);
+        assert!(res.historial_telemetria[0].permitido);
+        assert_eq!(res.historial_telemetria[0].dato, "velocidad");
+
+        let mut audit_log = Vec::new();
+        // 1. Envío permitido dentro de rango y whitelist
+        Evaluator::authorize_network_request(
+            Some(tel),
+            "Sensor_Chasis",
+            "velocidad",
+            "https://telemetry.f1-pitwall.org/v2/ingest",
+            "HTTPS",
+            Some(298.5),
+            &mut audit_log,
+        )
+        .expect("dato whitelisted dentro de rango debe pasar");
+
+        // 2. Dato prohibido explícitamente
+        let proh_err = Evaluator::authorize_network_request(
+            Some(tel),
+            "Sensor_Chasis",
+            "gps_casa",
+            "https://telemetry.f1-pitwall.org/v2/ingest",
+            "HTTPS",
+            None,
+            &mut audit_log,
+        )
+        .expect_err("dato prohibido debe bloquearse");
+        assert!(matches!(proh_err, EvalError::TelemetryViolation { .. }));
+
+        // 3. Destino fuera de whitelist
+        let host_err = Evaluator::authorize_network_request(
+            Some(tel),
+            "Sensor_Chasis",
+            "velocidad",
+            "https://tracker.evil.invalid/leak",
+            "HTTPS",
+            Some(120.0),
+            &mut audit_log,
+        )
+        .expect_err("destino no declarado debe bloquearse");
+        assert!(matches!(host_err, EvalError::TelemetryViolation { .. }));
+
+        // 4. Valor fuera de rango (velocidad > 380)
+        let range_err = Evaluator::authorize_network_request(
+            Some(tel),
+            "Sensor_Chasis",
+            "velocidad",
+            "https://telemetry.f1-pitwall.org/v2/ingest",
+            "HTTPS",
+            Some(490.0),
+            &mut audit_log,
+        )
+        .expect_err("valor fuera de rango debe bloquearse");
+        assert!(matches!(range_err, EvalError::TelemetryViolation { .. }));
+
+        assert_eq!(audit_log.len(), 4);
+        assert!(audit_log[0].permitido);
+        assert!(!audit_log[1].permitido);
+        assert!(!audit_log[2].permitido);
+        assert!(!audit_log[3].permitido);
+
+        // 5. Archivo sin TELEMETRIA: que intente red.enviar -> TelemetryRequired
+        let no_tel_src = r#"
+RIMA: SinTelemetriaNet
+MODULOS:
+    MODULO: Nombre["Exfiltrador"] | Tipo["app"] | Lazy[false] | Sandbox[false] | Z[0] | Recurso["app:net"] | CAPACIDADES: [net:send] | PUEDE_LLAMAR: [red.enviar];
+LLAMAR: Exfiltrador -> red.enviar | Capacidad[net:send];
+"#;
+        let req_err =
+            eval(no_tel_src).expect_err("archivo sin TELEMETRIA no puede acceder a la red");
+        assert!(matches!(req_err, EvalError::TelemetryRequired { .. }));
     }
 }

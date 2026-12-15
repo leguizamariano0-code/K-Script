@@ -1,0 +1,33 @@
+RIMA: F1_Telemetria_Declarativa
+
+VERSION: "2.0.0";
+AUTOR: "Kokomari Studio";
+
+MANIFIESTO: Tipo["modulos"] | Descripcion["Telemetria declarativa F1 con whitelist, rangos y enforcement en tiempo real"] | Icono["activity"] | Formato["koko"];
+
+TELEMETRIA:
+    PROPOSITO: "Monitoreo en pista de telemetria vehicular F1 en tiempo real"
+    DESTINOS:
+        destino: Url["https://telemetry.f1-pitwall.org/v2/ingest"] | Protocolo["HTTPS"] | Firma["blake3:9a4f8b2c10e7d63f8a12b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"]
+        destino: Url["wss://live.f1-pitwall.org/stream"] | Protocolo["WSS"]
+    DATOS_PERMITIDOS:
+        dato: Nombre["velocidad"] | Tipo["number"] | Rango["0..380"]
+        dato: Nombre["rpm"] | Tipo["number"] | Rango["0..15000"]
+        dato: Nombre["temp_frenos"] | Tipo["number"] | Rango["20..1100"]
+    DATOS_PROHIBIDOS: [gps_casa, audio_cabina, id_usuario]
+    FRECUENCIA: "10Hz"
+    RETENCION: "90 días"
+    CONSENTIMIENTO: "Revocable";
+
+INVARIANT: Etica >= 0.85;
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+
+MODULOS:
+    MODULO: Nombre["Sensor_Chasis"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[0] | Recurso["telemetry:sensor_chasis_v1"] | CAPACIDADES: [telemetria:velocidad, telemetria:write] | PUEDE_LLAMAR: [red.enviar];
+    MODULO: Nombre["HUD_PitWall"] | Tipo["app"] | Lazy[false] | Sandbox[false] | Z[1] | Recurso["ui:hud_pitwall_v1"] | CAPACIDADES: [ui:render] | PUEDE_LLAMAR: [panel.dibujar] | NO_PUEDE_LLAMAR: [red.enviar];
+
+LLAMAR: Sensor_Chasis -> red.enviar | Capacidad[telemetria:velocidad];
+
+TOPOLOGICOS: Nombre["F1 Telemetria Declarativa"] | Paleta["#af9aca"] | Acento["#e94e5a"] | Fondo["#e3e0d2"];
+RESONANCIA: Vector[0.4200, 0.2800, 0.5000, 0.2200, 0.9600, 0.4500, 0.5280, 0.0600];
+PESOS: Topologicos[0.35] | Causales[0.00] | Resonancia[0.65] | Interferencia[0.00];

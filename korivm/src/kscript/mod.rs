@@ -14,6 +14,8 @@ pub mod errors;
 pub mod evaluator;
 pub mod lexer;
 pub mod parser;
+pub mod ui_ast;
+pub mod ui_tokens;
 
 // Re-exports internos
 pub use ast::Rima;

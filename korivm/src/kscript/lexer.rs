@@ -29,6 +29,7 @@ pub enum Token {
     Colon,        // :
     Comma,        // ,
     Semicolon,    // ;
+    Dot,          // .
     Slash,        // / (separador de secciones en LayoutMap 🗺️[Header/Footer])
     OpenBracket,  // [
     CloseBracket, // ]
@@ -57,6 +58,17 @@ pub enum Token {
     GlyphHorizontal, // •-
     GlyphMap,        // 🗺️
 
+    // ---- Rosa de los Vientos y Aire (UI / K-CSS Fase A) ----
+    WindRoseNorth,     // [^]
+    WindRoseNorthSub,  // [^S]
+    WindRoseWest,      // [<|]
+    WindRoseWestTotal, // [<|T]
+    WindRoseCenter,    // [□]
+    WindRoseEast,      // [|>]
+    WindRoseSouth,     // [v]
+    AirDash(u8),       // -, --, --- en contexto layout/UI
+    WindowSquare,      // ▢ (control de ventana [- ▢ X])
+
     // ---- Control ----
     Comment(String),
     Newline,
@@ -78,6 +90,7 @@ impl Token {
             Token::Colon => "':'",
             Token::Comma => "','",
             Token::Semicolon => "';'",
+            Token::Dot => "'.'",
             Token::Slash => "'/'",
             Token::OpenBracket => "'['",
             Token::CloseBracket => "']'",
@@ -101,6 +114,15 @@ impl Token {
             Token::GlyphVertical => "'•|'",
             Token::GlyphHorizontal => "'•-'",
             Token::GlyphMap => "'🗺️'",
+            Token::WindRoseNorth => "'[^]'",
+            Token::WindRoseNorthSub => "'[^S]'",
+            Token::WindRoseWest => "'[<|]'",
+            Token::WindRoseWestTotal => "'[<|T]'",
+            Token::WindRoseCenter => "'[□]'",
+            Token::WindRoseEast => "'[|>]'",
+            Token::WindRoseSouth => "'[v]'",
+            Token::AirDash(_) => "aire ('-'/'--'/'---')",
+            Token::WindowSquare => "'▢'",
             Token::Comment(_) => "comentario",
             Token::Newline => "salto de línea",
             Token::EOF => "fin de archivo",
@@ -142,6 +164,7 @@ pub struct Lexer<'a> {
     pos: usize,
     line: u32,
     col: u32,
+    in_ui_context: bool,
     _phantom: std::marker::PhantomData<&'a str>,
 }
 
@@ -152,6 +175,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line: 1,
             col: 1,
+            in_ui_context: false,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -336,6 +360,16 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
+            // Glifos de Rosa de los Vientos (antes de '[' y de operadores)
+            if c == '[' {
+                let (l, col, off) = (self.line, self.col, self.pos);
+                if let Some(wr_tok) = self.try_lex_wind_rose() {
+                    self.in_ui_context = true;
+                    tokens.push((wr_tok, self.current_span(l, col, off)));
+                    continue;
+                }
+            }
+
             // Números (incluyendo negativos)
             if c.is_ascii_digit()
                 || (c == '-' && matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()))
@@ -398,11 +432,32 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
+            // Guiones de aire (`-`, `--`, `---`) en contexto UI o múltiples (`--`, `---`)
+            if c == '-' && (self.in_ui_context || self.peek_at(1) == Some('-')) {
+                let mut count: u8 = 0;
+                while self.peek() == Some('-') && count < 3 {
+                    self.advance();
+                    count += 1;
+                }
+                tokens.push((Token::AirDash(count), self.current_span(l, col, off)));
+                continue;
+            }
+
+            // Actualizar estado UI al ver ':' después de identificador de sección
+            if let (':', Some((Token::Identifier(prev), _))) = (c, tokens.last()) {
+                if prev.eq_ignore_ascii_case("ui") || prev.eq_ignore_ascii_case("contexto") {
+                    self.in_ui_context = true;
+                } else if is_non_ui_top_keyword(prev) {
+                    self.in_ui_context = false;
+                }
+            }
+
             // Operadores y puntuación de 1 carácter
             let tok = match c {
                 ':' => Token::Colon,
                 ',' => Token::Comma,
                 ';' => Token::Semicolon,
+                '.' => Token::Dot,
                 '/' => Token::Slash,
                 '[' => Token::OpenBracket,
                 ']' => Token::CloseBracket,
@@ -416,6 +471,7 @@ impl<'a> Lexer<'a> {
                 '-' => Token::Minus,
                 '>' => Token::Gt,
                 '<' => Token::Lt,
+                '\u{25A2}' => Token::WindowSquare,
                 _ => {
                     return Err(self.make_error(
                         format!("carácter inesperado '{}'", c),
@@ -431,6 +487,32 @@ impl<'a> Lexer<'a> {
     }
 
     // ---- Helpers de lectura ----
+
+    fn try_lex_wind_rose(&mut self) -> Option<Token> {
+        let matched: Option<(usize, Token)> = match (
+            self.peek_at(1),
+            self.peek_at(2),
+            self.peek_at(3),
+            self.peek_at(4),
+        ) {
+            (Some('^'), Some(']'), _, _) => Some((3, Token::WindRoseNorth)),
+            (Some('^'), Some('S'), Some(']'), _) => Some((4, Token::WindRoseNorthSub)),
+            (Some('<'), Some('|'), Some(']'), _) => Some((4, Token::WindRoseWest)),
+            (Some('<'), Some('|'), Some('T'), Some(']')) => Some((5, Token::WindRoseWestTotal)),
+            (Some('□'), Some(']'), _, _) => Some((3, Token::WindRoseCenter)),
+            (Some('|'), Some('>'), Some(']'), _) => Some((4, Token::WindRoseEast)),
+            (Some('v'), Some(']'), _, _) => Some((3, Token::WindRoseSouth)),
+            _ => None,
+        };
+        if let Some((len, tok)) = matched {
+            for _ in 0..len {
+                self.advance();
+            }
+            Some(tok)
+        } else {
+            None
+        }
+    }
 
     fn skip_whitespace_non_newline(&mut self) {
         while let Some(c) = self.peek() {
@@ -536,6 +618,42 @@ impl<'a> Lexer<'a> {
             Ok(Token::Integer(val))
         }
     }
+}
+
+fn is_non_ui_top_keyword(ident: &str) -> bool {
+    matches!(
+        ident.to_uppercase().as_str(),
+        "RIMA"
+            | "VERSION"
+            | "AUTOR"
+            | "HASH"
+            | "FIRMA"
+            | "MANIFIESTO"
+            | "INDICE"
+            | "HISTORIAL"
+            | "SEED"
+            | "TELEMETRIA"
+            | "RECURSOS"
+            | "COMPOSICION"
+            | "MODULOS"
+            | "MODULO"
+            | "CAPACIDADES"
+            | "PUEDE_LLAMAR"
+            | "NO_PUEDE_LLAMAR"
+            | "LLAMAR"
+            | "INVARIANT"
+            | "FRECUENCIAS"
+            | "TOPOLOGICOS"
+            | "REFERENCIA"
+            | "SNAPSHOT"
+            | "CAUSAL"
+            | "ORDEN"
+            | "RESONANCIA"
+            | "TRAYECTORIA"
+            | "ARMONICOS"
+            | "RESIDUO"
+            | "PESOS"
+    )
 }
 
 // ============================================================================
@@ -768,5 +886,35 @@ INVARIANT: Etica >= 0.85"#;
             .iter()
             .any(|t| matches!(t, Token::String(s) if s == "2.0.0-hello")));
         assert!(toks.iter().any(|t| matches!(t, Token::Gte)));
+    }
+
+    #[test]
+    fn test_wind_rose_and_air_dash_tokens() {
+        let toks = lex_no_eof("[^] [^S] [<|] [<|T] [□] [|>] [v]");
+        assert_eq!(
+            toks,
+            vec![
+                Token::WindRoseNorth,
+                Token::WindRoseNorthSub,
+                Token::WindRoseWest,
+                Token::WindRoseWestTotal,
+                Token::WindRoseCenter,
+                Token::WindRoseEast,
+                Token::WindRoseSouth,
+            ]
+        );
+
+        let header =
+            lex_no_eof("[^]: -Back to start--Nombre de app--Remix-Share-Publish-Bug-Ajustes-");
+        assert_eq!(header[0], Token::WindRoseNorth);
+        assert_eq!(header[1], Token::Colon);
+        assert_eq!(header[2], Token::AirDash(1));
+        assert_eq!(header[6], Token::AirDash(2));
+        assert_eq!(header[10], Token::AirDash(2));
+        assert_eq!(header[12], Token::AirDash(1));
+        assert_eq!(header[20], Token::AirDash(1));
+
+        let triple = lex_no_eof("Ui:Espacio\n[^]: ---Centro---");
+        assert!(triple.contains(&Token::AirDash(3)));
     }
 }

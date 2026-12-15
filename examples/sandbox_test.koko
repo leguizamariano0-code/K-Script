@@ -1,0 +1,22 @@
+RIMA: SandboxWorkerIsolationTest
+
+VERSION: "3.0.0-workers";
+AUTOR: "Mariano_Leguiza";
+
+MANIFIESTO: Tipo["modulos"] | Descripcion["Fase E.3: Aislamiento físico con Web Workers reales, ejecución paralela y tolerancia a fallos"] | Icono["shield-check"] | Formato["koko-stack"];
+
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+
+MODULOS:
+    MODULO: Nombre["Modulo_A"] | Tipo["app"] | Lazy[false] | Sandbox[false] | Z[0] | Recurso["main:heavy:160ms"];
+    MODULO: Nombre["Modulo_B"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[1] | Recurso["worker:heavy:160ms"];
+    MODULO: Nombre["Modulo_C"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[2] | Recurso["worker:crash:Simulated module C panic"];
+
+TOPOLOGICOS: Nombre["Sandbox Test"] | Paleta["#af9aca"] | Acento["#e94e5a"] | Fondo["#e3e0d2"];
+
+RESONANCIA: Vector[0.4500, 0.2000, 0.5000, 0.2500, 0.9600, 0.4000, 0.5280, 0.0600];
+
+PESOS: Topologicos[0.25] | Causales[0.00] | Resonancia[0.55] | Interferencia[0.20];

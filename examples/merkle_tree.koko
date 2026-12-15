@@ -1,0 +1,20 @@
+RIMA: MerkleTreeDemo
+VERSION: "2.0.0"
+AUTOR: "Kokomari Studio"
+MANIFIESTO: Tipo["modulos"] | Descripcion["Arbol Merkle DAG verificable con 3 módulos BLAKE3 y lazy loading"] | Formato["koko"];
+INDICE:
+    modulo[Fondo_Base] = blake3:50e4913b226b12de1e6c4a8f7c3fea855926cf9ae0ddfc0441435da4c5a94658 | size:1KB | deps:[];
+    modulo[Malla_Cubo] = blake3:1e1ec4440d548fa035d7fd75161e89cff636646b6ae991c86b4f096d7e504d21 | size:2KB | deps:[Fondo_Base];
+    modulo[HUD_Panel] = blake3:bdd28eaebf888fef3c55faf2640d6e64dc25fa18c7a259308fb04bb56b28ac43 | size:1KB | deps:[Fondo_Base, Malla_Cubo];
+HISTORIAL: Seeds["seed_00_fondo_base", "seed_01_malla_cubo", "seed_02_hud_ayni"];
+INVARIANT: Etica >= 0.85
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963
+
+MODULOS:
+    MODULO: Nombre["Fondo_Base"] | Tipo["image"] | Lazy[false] | Sandbox[false] | Z[-1] | Recurso["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="];
+    MODULO: Nombre["Malla_Cubo"] | Tipo["3d"] | Lazy[true] | Sandbox[true] | Z[0] | Recurso["data:model/gltf-binary;base64,Z2xURgIAAABcAAAASlNPTnsiYXNzZXQiOnsidmVyc2lvbiI6IjIuMCJ9fQ=="];
+    MODULO: Nombre["HUD_Panel"] | Tipo["app"] | Lazy[false] | Sandbox[true] | Z[1] | Recurso["ui:hud_overlay_v1"];
+
+TOPOLOGICOS: Nombre["Merkle DAG Demo"] | Arquitectura["Merkle-BLAKE3"]
+RESONANCIA: Vector[0.35, 0.20, 0.45, 0.18, 0.95, 0.12, 0.528, 0.08]
+PESOS: Topologicos[0.30] | Causales[0.00] | Resonancia[0.70] | Interferencia[0.00]
