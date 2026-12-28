@@ -2,11 +2,21 @@ import React, { useState } from 'react';
 import { Play, Pause, SkipForward, SkipBack, Volume2, Music, Disc, ListMusic, Radio, Heart } from 'lucide-react';
 import type { KokoUiSection } from '../../kscript/uiAst';
 
+import { useAyniAccessibleMode } from './AyniAccessibilityContext';
+
 export interface AyniReproductorProps {
   section: KokoUiSection;
+  descripcion?: string;
+  accessibleMode?: boolean;
 }
 
-export const AyniReproductor: React.FC<AyniReproductorProps> = ({ section }) => {
+export const AyniReproductor: React.FC<AyniReproductorProps> = ({
+  section,
+  descripcion,
+  accessibleMode,
+}) => {
+  const isAccessible = useAyniAccessibleMode(accessibleMode);
+  const resolvedDescripcion = descripcion?.trim() || undefined;
   const [isPlaying, setIsPlaying] = useState(false);
   const [activeTab, setActiveTab] = useState<'canciones' | 'albumes' | 'playlists' | 'generos'>('canciones');
   const [currentTime, setCurrentTime] = useState(42);
@@ -28,7 +38,16 @@ export const AyniReproductor: React.FC<AyniReproductorProps> = ({ section }) => 
   return (
     <div
       data-testid="ayni-reproductor"
-      className="flex flex-col md:flex-row rounded-[var(--radius)] bg-white/70 backdrop-blur-[var(--blur)] border border-[var(--primary)]/40 shadow-xl overflow-hidden text-[var(--text)] w-full font-['Nunito',sans-serif]"
+      role="region"
+      aria-label={resolvedDescripcion}
+      className="flex flex-col gap-1.5 w-full"
+    >
+    <div
+      className={`flex flex-col md:flex-row rounded-[var(--radius)] backdrop-blur-[var(--blur)] shadow-xl overflow-hidden text-[var(--text)] w-full font-['Nunito',sans-serif] ${
+        isAccessible
+          ? 'bg-white border-2 border-[#1D1D1B] contrast-125'
+          : 'bg-white/70 border border-[var(--primary)]/40'
+      }`}
     >
       {/* Sidebar de Navegación */}
       <div className="w-full md:w-56 bg-black/5 border-r border-[var(--primary)]/20 p-4 flex flex-col gap-3">
@@ -151,6 +170,15 @@ export const AyniReproductor: React.FC<AyniReproductorProps> = ({ section }) => 
           </div>
         </div>
       </div>
+      </div>
+      {isAccessible && resolvedDescripcion && (
+        <p
+          data-testid="ayni-component-descripcion"
+          className="px-2 text-xs text-[#4A4A48] font-medium"
+        >
+          {resolvedDescripcion}
+        </p>
+      )}
     </div>
   );
 };

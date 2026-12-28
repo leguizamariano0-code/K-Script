@@ -13,14 +13,23 @@ pub mod dictionary;
 pub mod errors;
 pub mod evaluator;
 pub mod lexer;
+pub mod nav_ast;
 pub mod parser;
 pub mod ui_ast;
 pub mod ui_tokens;
 
 // Re-exports internos
-pub use ast::Rima;
+pub use ast::{
+    DatoPermitido, ResiduoItem, Rima, Seed, SeedChange, TelemetriaBlock, TelemetriaDestino,
+    TelemetriaLogEntry, TelemetriaWhitelistEntry,
+};
 pub use dictionary::KScriptDictionary;
 pub use errors::KScriptError;
-pub use evaluator::Evaluator;
+pub use evaluator::{
+    aplicar_seed, aplicar_seed_with_public_key, verify_seed_signature, Evaluator, Koko, SeedError,
+};
 pub use lexer::Lexer;
+pub use nav_ast::{KokoNavTree, NavContent, NavNode, NavPosition};
 pub use parser::Parser;
+pub use ui_ast::{KokoUiSection, KokoUiTree};
+pub use ui_tokens::{UiAlign, UiGridSpec, UiTypographyScale, VibeName, VibeTokens};

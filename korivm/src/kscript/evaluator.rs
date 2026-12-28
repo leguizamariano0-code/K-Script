@@ -8,6 +8,7 @@
 
 use crate::kscript::ast::*;
 use crate::kscript::dictionary::KScriptDictionary;
+use crate::kscript::nav_ast::{KokoNavTree, NavContent, NavNode};
 use crate::kscript::parser::Parser;
 use crate::kscript::ui_ast::{KokoUiSection, KokoUiTree};
 use fips204::ml_dsa_44::{self, PK_LEN, SIG_LEN};
@@ -106,6 +107,25 @@ pub enum EvalError {
         dato: String,
         destino: String,
         motivo: String,
+    },
+    NavDuplicateNode {
+        id: String,
+    },
+    NavParentNotFound {
+        node: String,
+        parent: String,
+    },
+    NavChildNotFound {
+        node: String,
+        child: String,
+    },
+    NavCycleDetected {
+        node: String,
+    },
+    NavReferenceNotFound {
+        node: String,
+        kind: String,
+        target: String,
     },
     NotImplemented {
         verb: String,
@@ -222,6 +242,29 @@ impl fmt::Display for EvalError {
                 "violación de telemetría en '{}': dato '{}' -> '{}' ({})",
                 modulo, dato, destino, motivo
             ),
+            EvalError::NavDuplicateNode { id } => {
+                write!(f, "nodo de navegación duplicado: '{}'", id)
+            }
+            EvalError::NavParentNotFound { node, parent } => write!(
+                f,
+                "nodo padre '{}' referenciado por '{}' no existe",
+                parent, node
+            ),
+            EvalError::NavChildNotFound { node, child } => write!(
+                f,
+                "nodo hijo '{}' declarado por '{}' no existe",
+                child, node
+            ),
+            EvalError::NavCycleDetected { node } => write!(
+                f,
+                "ciclo detectado en árbol de navegación NODO en '{}'",
+                node
+            ),
+            EvalError::NavReferenceNotFound { node, kind, target } => write!(
+                f,
+                "referencia {} '{}' en NODO '{}' no existe",
+                kind, target, node
+            ),
             EvalError::NotImplemented { verb, subject } => write!(
                 f,
                 "verbo '{}' sobre sujeto '{}' no implementado en MVP",
@@ -284,6 +327,10 @@ pub struct ExecutionContext {
     pub layout: Vec<LayoutSection>,
     /// Secciones UI declarativas (`Ui:<Nombre>`) de Fase A.
     pub ui_sections: Vec<KokoUiSection>,
+    /// Nodos declarativos de Navegación Fractal (`NODO:`) de Fase 3.2.a.
+    pub nav_nodes: Vec<NavNode>,
+    /// Árbol validado de Navegación Fractal.
+    pub nav_tree: Option<KokoNavTree>,
     /// Manifiesto semántico opcional en Capa 0.
     pub manifiesto: Option<Manifiesto>,
     /// Índice Merkle DAG de módulos leído en Capa 0 (`INDICE:`).
@@ -314,6 +361,12 @@ pub struct ExecutionContext {
     pub residuo_audio: Option<String>,
     /// Data URL de modelo 3D (GLB/glTF/OBJ) decodificada desde Capa 4 (`RESIDUO`).
     pub residuo_3d: Option<String>,
+    /// Caption/alt-text semántico opcional del residuo en Capa 4 (v3.1 AI-friendly).
+    pub residuo_caption: Option<String>,
+    /// Lista estructurada de residuos multimedia decodificados con sus captions opcionales.
+    pub residuo_items: Vec<ResiduoItem>,
+    /// Identificadores declarados en `RESIDUO:` (`Id[...]` o `Nombre[...]`) para validar referencias `NODO:`.
+    pub residuo_ids: HashSet<String>,
     /// Si se ejecutó algún bloque RESIDUO, qué Tipo declaró y sus bytes decodificados.
     pub has_residue: bool,
     pub residue_tipo: Option<String>,
@@ -409,6 +462,8 @@ impl ExecutionContext {
             variables: HashMap::new(),
             layout: Vec::new(),
             ui_sections: Vec::new(),
+            nav_nodes: Vec::new(),
+            nav_tree: None,
             manifiesto: None,
             indice: IndexBlock::default(),
             historial: None,
@@ -425,6 +480,9 @@ impl ExecutionContext {
             residuo_renderizable: None,
             residuo_audio: None,
             residuo_3d: None,
+            residuo_caption: None,
+            residuo_items: Vec::new(),
+            residuo_ids: HashSet::new(),
             has_residue: false,
             residue_tipo: None,
             residue_bytes: None,
@@ -550,6 +608,7 @@ pub struct EvaluationResult {
     pub weights: Option<WeightsBlock>,
     pub layout: Vec<LayoutSection>,
     pub ui_tree: Option<KokoUiTree>,
+    pub nav_tree: Option<KokoNavTree>,
     pub manifiesto: Option<Manifiesto>,
     pub indice: IndexBlock,
     pub historial: Option<HistorialBlock>,
@@ -567,6 +626,8 @@ pub struct EvaluationResult {
     pub residuo_renderizable: Option<String>,
     pub residuo_audio: Option<String>,
     pub residuo_3d: Option<String>,
+    pub residuo_caption: Option<String>,
+    pub residuo_items: Vec<ResiduoItem>,
     pub compression_stats: Option<CompressionStats>,
     pub last_value: Value,
     pub history: Vec<String>,
@@ -666,6 +727,7 @@ impl Evaluator {
         // Fase 2: validar presupuestos RECURSOS, INDICE, capacidades, invariantes, Manifiesto y FIRMA
         Self::validate_recursos(&ctx)?;
         Self::validate_indice(&ctx)?;
+        Self::validate_nav_tree(&mut ctx)?;
         Self::validate_module_calls(&mut ctx)?;
         Self::validate_invariants(&ctx)?;
         Self::validate_manifiesto(&ctx)?;
@@ -712,6 +774,7 @@ impl Evaluator {
             } else {
                 Some(KokoUiTree::from_sections(ctx.ui_sections.clone()))
             },
+            nav_tree: ctx.nav_tree.clone(),
             manifiesto: ctx.manifiesto.clone(),
             indice: ctx.indice.clone(),
             historial: ctx.historial.clone(),
@@ -729,6 +792,8 @@ impl Evaluator {
             residuo_renderizable: ctx.residuo_renderizable.clone(),
             residuo_audio: ctx.residuo_audio.clone(),
             residuo_3d: ctx.residuo_3d.clone(),
+            residuo_caption: ctx.residuo_caption.clone(),
+            residuo_items: ctx.residuo_items.clone(),
             compression_stats: ctx.compression_stats.clone(),
             last_value: ctx.last_result.clone(),
             history: ctx.history.clone(),
@@ -909,6 +974,9 @@ impl Evaluator {
                         merge_unique_strings(&mut item.capacidades, &entry.capacidades);
                         merge_unique_strings(&mut item.puede_llamar, &entry.puede_llamar);
                         merge_unique_strings(&mut item.no_puede_llamar, &entry.no_puede_llamar);
+                        if item.descripcion.is_none() {
+                            item.descripcion = entry.descripcion.clone();
+                        }
                     }
                     item.restringido = !item.capacidades.is_empty()
                         || !item.puede_llamar.is_empty()
@@ -1179,6 +1247,8 @@ impl Evaluator {
                 let mut declared_tipo: Option<String> = None;
                 let mut declared_mime: Option<String> = None;
                 let mut residue_codificacion: Option<String> = None;
+                let mut residue_caption: Option<String> = None;
+                let initial_items_len = ctx.residuo_items.len();
 
                 for p in params {
                     let kl = p.key.to_lowercase();
@@ -1195,6 +1265,24 @@ impl Evaluator {
                         if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
                             residue_codificacion = Some(s.clone());
                         }
+                    } else if matches!(
+                        kl.as_str(),
+                        "caption" | "alt" | "leyenda" | "epigrafe" | "epígrafe"
+                    ) {
+                        if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                residue_caption = Some(trimmed.to_string());
+                                ctx.residuo_caption = Some(trimmed.to_string());
+                            }
+                        }
+                    } else if matches!(kl.as_str(), "id" | "nombre" | "name") {
+                        if let Parametro::String(s) | Parametro::Identifier(s) = &p.value {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                ctx.residuo_ids.insert(trimmed.to_string());
+                            }
+                        }
                     }
                 }
 
@@ -1209,7 +1297,8 @@ impl Evaluator {
                     let kl = p.key.to_lowercase();
                     let is_meta_key = matches!(
                         kl.as_str(),
-                        "tipo"
+                        "id" | "name"
+                            | "tipo"
                             | "type"
                             | "mime"
                             | "mimetype"
@@ -1218,6 +1307,11 @@ impl Evaluator {
                             | "codificación"
                             | "encoding"
                             | "descripcion"
+                            | "caption"
+                            | "alt"
+                            | "leyenda"
+                            | "epigrafe"
+                            | "epígrafe"
                             | "icono"
                             | "nombre"
                             | "algoritmo"
@@ -1345,6 +1439,10 @@ impl Evaluator {
                                 let final_mime = if let Some(ref m) = declared_mime {
                                     if m.contains('/') {
                                         m.clone()
+                                    } else if m.eq_ignore_ascii_case("ogg")
+                                        && rd.mime_type == "audio/opus"
+                                    {
+                                        "audio/ogg".to_string()
                                     } else if rd.mime_type.starts_with("audio/") {
                                         rd.mime_type.clone()
                                     } else {
@@ -1352,6 +1450,8 @@ impl Evaluator {
                                             "mp3" => "audio/mp3".to_string(),
                                             "mpeg" => "audio/mpeg".to_string(),
                                             "ogg" => "audio/ogg".to_string(),
+                                            "opus" => "audio/opus".to_string(),
+                                            "aac" => "audio/aac".to_string(),
                                             "wav" => "audio/wav".to_string(),
                                             _ => sniff_audio_mime(&rd.bytes)
                                                 .unwrap_or("audio/wav")
@@ -1365,8 +1465,16 @@ impl Evaluator {
                                         .unwrap_or("audio/wav")
                                         .to_string()
                                 };
-                                ctx.residuo_audio =
-                                    Some(format!("data:{};base64,{}", final_mime, rd.base64));
+                                let data_url = format!("data:{};base64,{}", final_mime, rd.base64);
+                                ctx.residuo_audio = Some(data_url.clone());
+                                ctx.residuo_items.push(ResiduoItem {
+                                    tipo: declared_tipo
+                                        .clone()
+                                        .or_else(|| Some("audio".to_string())),
+                                    mime: Some(final_mime.clone()),
+                                    data_url: Some(data_url),
+                                    caption: residue_caption.clone(),
+                                });
                                 ctx.log(format!(
                                     "residue decoded audio: {} ({} bytes)",
                                     final_mime,
@@ -1397,8 +1505,14 @@ impl Evaluator {
                                         .unwrap_or("model/gltf-binary")
                                         .to_string()
                                 };
-                                ctx.residuo_3d =
-                                    Some(format!("data:{};base64,{}", final_mime, rd.base64));
+                                let data_url = format!("data:{};base64,{}", final_mime, rd.base64);
+                                ctx.residuo_3d = Some(data_url.clone());
+                                ctx.residuo_items.push(ResiduoItem {
+                                    tipo: declared_tipo.clone().or_else(|| Some("3d".to_string())),
+                                    mime: Some(final_mime.clone()),
+                                    data_url: Some(data_url),
+                                    caption: residue_caption.clone(),
+                                });
                                 ctx.log(format!(
                                     "residue decoded 3d: {} ({} bytes)",
                                     final_mime,
@@ -1420,8 +1534,16 @@ impl Evaluator {
                                         .unwrap_or("image/png")
                                         .to_string()
                                 };
-                                ctx.residuo_renderizable =
-                                    Some(format!("data:{};base64,{}", final_mime, rd.base64));
+                                let data_url = format!("data:{};base64,{}", final_mime, rd.base64);
+                                ctx.residuo_renderizable = Some(data_url.clone());
+                                ctx.residuo_items.push(ResiduoItem {
+                                    tipo: declared_tipo
+                                        .clone()
+                                        .or_else(|| Some("image".to_string())),
+                                    mime: Some(final_mime.clone()),
+                                    data_url: Some(data_url),
+                                    caption: residue_caption.clone(),
+                                });
                                 ctx.log(format!(
                                     "residue decoded image: {} ({} bytes)",
                                     final_mime,
@@ -1430,6 +1552,14 @@ impl Evaluator {
                             }
                         }
                     }
+                }
+                if ctx.residuo_items.len() == initial_items_len && residue_caption.is_some() {
+                    ctx.residuo_items.push(ResiduoItem {
+                        tipo: declared_tipo,
+                        mime: declared_mime,
+                        data_url: None,
+                        caption: residue_caption,
+                    });
                 }
                 ctx.log(format!("residue: {} params", params.len()));
             }
@@ -1498,6 +1628,10 @@ impl Evaluator {
                     section.name,
                     section.wind_rose.declared_slots.len()
                 ));
+            }
+            StatementKind::Nodo(node) => {
+                ctx.nav_nodes.push(node.clone());
+                ctx.log(format!("nodo declarado: '{}'", node.id));
             }
             StatementKind::ModuleCall(call) => {
                 ctx.module_calls.push(call.clone());
@@ -2247,6 +2381,23 @@ impl Evaluator {
                 tipo: expected_raw.clone(),
             });
         }
+
+        // Validación estricta de codecs modernos cuando el MANIFIESTO declara Formato explícito.
+        if let Some(ref fmt_raw) = m.formato {
+            let fmt = fmt_raw.trim().to_lowercase();
+            if matches!(fmt.as_str(), "avif" | "webp" | "opus" | "aac") {
+                let fmt_ok = ctx
+                    .residue_bytes
+                    .as_deref()
+                    .and_then(|b| matches_magic_bytes(&fmt, b))
+                    .unwrap_or(false);
+                if !fmt_ok {
+                    return Err(EvalError::MagicBytesMismatch {
+                        tipo: fmt_raw.clone(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2295,6 +2446,152 @@ impl Evaluator {
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_nav_tree(ctx: &mut ExecutionContext) -> Result<(), EvalError> {
+        if ctx.nav_nodes.is_empty() {
+            ctx.nav_tree = None;
+            return Ok(());
+        }
+
+        let mut nodes = ctx.nav_nodes.clone();
+        let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            if id_to_idx.contains_key(&node.id) {
+                return Err(EvalError::NavDuplicateNode {
+                    id: node.id.clone(),
+                });
+            }
+            id_to_idx.insert(node.id.clone(), idx);
+        }
+
+        // 1. Validar que todo `padre` e `hijos` explícitos existan, y auto-asignar hijos a padres.
+        let mut parent_child_links: Vec<(usize, String)> = Vec::new();
+        for node in &nodes {
+            if let Some(parent_id) = &node.padre {
+                let parent_idx = id_to_idx.get(parent_id).copied().ok_or_else(|| {
+                    EvalError::NavParentNotFound {
+                        node: node.id.clone(),
+                        parent: parent_id.clone(),
+                    }
+                })?;
+                parent_child_links.push((parent_idx, node.id.clone()));
+            }
+            for child_id in &node.hijos {
+                if !id_to_idx.contains_key(child_id) {
+                    return Err(EvalError::NavChildNotFound {
+                        node: node.id.clone(),
+                        child: child_id.clone(),
+                    });
+                }
+            }
+        }
+        for (parent_idx, child_id) in parent_child_links {
+            if !nodes[parent_idx].hijos.contains(&child_id) {
+                nodes[parent_idx].hijos.push(child_id);
+            }
+        }
+
+        // 2. Detectar ciclos en cadenas `padre` (ej. A -> B -> A o A -> A).
+        // 0 = no visitado, 1 = visitando, 2 = visitado
+        let mut color = vec![0u8; nodes.len()];
+        for start_idx in 0..nodes.len() {
+            if color[start_idx] != 0 {
+                continue;
+            }
+            let mut curr = Some(start_idx);
+            let mut path_indices: Vec<usize> = Vec::new();
+            while let Some(idx) = curr {
+                if color[idx] == 1 {
+                    return Err(EvalError::NavCycleDetected {
+                        node: nodes[idx].id.clone(),
+                    });
+                }
+                if color[idx] == 2 {
+                    break;
+                }
+                color[idx] = 1;
+                path_indices.push(idx);
+                curr = nodes[idx]
+                    .padre
+                    .as_ref()
+                    .and_then(|p| id_to_idx.get(p).copied());
+            }
+            for idx in path_indices {
+                color[idx] = 2;
+            }
+        }
+
+        // 2b. Detectar ciclos en `hijos` explícitos.
+        let mut child_color = vec![0u8; nodes.len()];
+        fn dfs_children(
+            idx: usize,
+            nodes: &[NavNode],
+            id_to_idx: &HashMap<String, usize>,
+            color: &mut [u8],
+        ) -> Result<(), EvalError> {
+            color[idx] = 1;
+            for child_id in &nodes[idx].hijos {
+                if let Some(&c_idx) = id_to_idx.get(child_id) {
+                    if color[c_idx] == 1 {
+                        return Err(EvalError::NavCycleDetected {
+                            node: nodes[c_idx].id.clone(),
+                        });
+                    }
+                    if color[c_idx] == 0 {
+                        dfs_children(c_idx, nodes, id_to_idx, color)?;
+                    }
+                }
+            }
+            color[idx] = 2;
+            Ok(())
+        }
+        for i in 0..nodes.len() {
+            if child_color[i] == 0 {
+                dfs_children(i, &nodes, &id_to_idx, &mut child_color)?;
+            }
+        }
+
+        // 3. Validar referencias `Residuo` y `Modulo`.
+        let module_names: HashSet<String> = ctx
+            .modulos
+            .iter()
+            .map(|m| m.nombre.clone())
+            .chain(ctx.indice.modules.iter().map(|e| e.name.clone()))
+            .collect();
+
+        for node in &nodes {
+            if let Some(content) = &node.contenido {
+                match content {
+                    NavContent::Residuo(ref_id) => {
+                        if !ctx.residuo_ids.contains(ref_id) {
+                            return Err(EvalError::NavReferenceNotFound {
+                                node: node.id.clone(),
+                                kind: "Residuo".into(),
+                                target: ref_id.clone(),
+                            });
+                        }
+                    }
+                    NavContent::Modulo(ref_id) => {
+                        if !module_names.contains(ref_id) {
+                            return Err(EvalError::NavReferenceNotFound {
+                                node: node.id.clone(),
+                                kind: "Modulo".into(),
+                                target: ref_id.clone(),
+                            });
+                        }
+                    }
+                    NavContent::Texto(_) | NavContent::Vacio => {}
+                }
+            }
+        }
+
+        let root_node = nodes
+            .iter()
+            .find(|n| n.padre.is_none())
+            .map(|n| n.id.clone());
+        ctx.nav_tree = Some(KokoNavTree { nodes, root_node });
         Ok(())
     }
 
@@ -2766,6 +3063,7 @@ impl Koko {
                     capacidades: m.capacidades.clone(),
                     puede_llamar: m.puede_llamar.clone(),
                     no_puede_llamar: m.no_puede_llamar.clone(),
+                    descripcion: m.descripcion.clone(),
                 });
             }
         }
@@ -4675,6 +4973,7 @@ Ui:PanelPrincipal
             }],
             firma: None,
             changelog: "Aplica hotfix al módulo HUD".to_string(),
+            resumen: None,
         };
         let pk_bytes = sign_seed_deterministic_for_test(&mut signed_seed, [0x2a; 32]);
 
@@ -4820,5 +5119,262 @@ LLAMAR: Exfiltrador -> red.enviar | Capacidad[net:send];
         let req_err =
             eval(no_tel_src).expect_err("archivo sin TELEMETRIA no puede acceder a la red");
         assert!(matches!(req_err, EvalError::TelemetryRequired { .. }));
+    }
+
+    #[test]
+    fn test_v31_ai_friendly_fields_and_backward_compatibility() {
+        // 1. Los 3 campos v3.1 se parsean y propagan correctamente (incluyendo herencia INDICE -> MODULO)
+        let hash_rep = compute_module_hash("ui:reproductor_ayni");
+        let hash_vis = compute_module_hash("ui:visualizador");
+        let src = format!(
+            r#"
+RIMA: AiFriendlyPackageTest
+VERSION: "3.1.0"
+INDICE:
+    modulo[Reproductor] = {} | size:1KB | Descripcion["Descripción heredada desde INDICE"] | deps:[];
+    modulo[Visualizador] = {} | size:1KB | Descripcion["Visualizador de espectro"] | deps:[Reproductor];
+HISTORIAL:
+    SEED:
+        Id["seed_v31"] |
+        Target["blake3:{}"] |
+        Before_Root["blake3:{}"] |
+        After_Root["blake3:{}"] |
+        Resumen["Agrega botón de descarga al reproductor"] |
+        Changelog["Actualiza UI del reproductor"];
+MODULOS:
+    MODULO: Nombre["Reproductor"] | Tipo["app"] | Lazy[false] | Sandbox[false] | Z[0] | Descripcion["Reproductor de música con play/pause"] | Recurso["ui:reproductor_ayni"];
+    MODULO: Nombre["Visualizador"] | Tipo["app"] | Lazy[true] | Sandbox[false] | Z[1] | Recurso["ui:visualizador"];
+RESIDUO: Tipo["image"] | Caption["Atardecer en la playa con nubes dispersas"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasCX6QAAAABJRU5ErkJggg=="];
+"#,
+            hash_rep,
+            hash_vis,
+            "11".repeat(32),
+            "11".repeat(32),
+            "22".repeat(32)
+        );
+        let res = eval(&src).expect("archivo v3.1 debe evaluar sin errores");
+        assert_eq!(
+            res.indice.modules[0].descripcion.as_deref(),
+            Some("Descripción heredada desde INDICE")
+        );
+        assert_eq!(
+            res.modulos[0].descripcion.as_deref(),
+            Some("Reproductor de música con play/pause")
+        );
+        assert_eq!(
+            res.modulos[1].descripcion.as_deref(),
+            Some("Visualizador de espectro")
+        );
+        assert_eq!(
+            res.residuo_caption.as_deref(),
+            Some("Atardecer en la playa con nubes dispersas")
+        );
+        assert_eq!(res.residuo_items.len(), 1);
+        assert_eq!(
+            res.residuo_items[0].caption.as_deref(),
+            Some("Atardecer en la playa con nubes dispersas")
+        );
+        assert!(res.residuo_renderizable.is_some());
+        let historial = res.historial.as_ref().expect("historial presente");
+        assert_eq!(
+            historial.seed_entries[0].resumen.as_deref(),
+            Some("Agrega botón de descarga al reproductor")
+        );
+
+        // 2. Retrocompatibilidad total: archivo sin los 3 campos opcionales sigue funcionando igual
+        let legacy_src = include_str!("../../../examples/merkle_tree.koko");
+        let legacy = eval(legacy_src).expect("archivo v3.0 sin campos v3.1 debe evaluar limpio");
+        assert!(legacy
+            .indice
+            .modules
+            .iter()
+            .all(|m| m.descripcion.is_none()));
+        assert!(legacy.modulos.iter().all(|m| m.descripcion.is_none()));
+        assert!(legacy.residuo_caption.is_none());
+        assert!(legacy.residuo_items.is_empty());
+
+        // 3. Ejemplos oficiales actualizados
+        let rep_src = include_str!("../../../examples/ayni_reproductor.koko");
+        let rep_res = eval(rep_src).expect("ayni_reproductor.koko debe evaluar limpio");
+        assert_eq!(
+            rep_res.modulos[0].descripcion.as_deref(),
+            Some("Reproductor de música con play/pause, carátula, barra de progreso, lista de canciones")
+        );
+
+        let img_src = include_str!("../../../examples/hello_image.koko");
+        let img_res = eval(img_src).expect("hello_image.koko debe evaluar limpio");
+        assert_eq!(
+            img_res.residuo_caption.as_deref(),
+            Some("Fotografía de un atardecer en la playa")
+        );
+        assert_eq!(
+            img_res.residuo_items[0].caption.as_deref(),
+            Some("Fotografía de un atardecer en la playa")
+        );
+
+        let seeds_src = include_str!("../../../examples/seeds_test.koko");
+        let seeds_res = eval(seeds_src).expect("seeds_test.koko debe evaluar limpio");
+        let entries = &seeds_res
+            .historial
+            .as_ref()
+            .expect("historial presente")
+            .seed_entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].resumen.as_deref(),
+            Some("Agrega botón de descarga al reproductor")
+        );
+        assert_eq!(
+            entries[1].resumen.as_deref(),
+            Some("Agrega botón de descarga al reproductor")
+        );
+    }
+
+    #[test]
+    fn test_modern_codecs_magic_bytes_and_mime() {
+        // Firmas reales mínimas por codec
+        let avif_bytes: &[u8] = &[
+            0x00, 0x00, 0x00, 0x1C, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f', 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let webp_bytes: &[u8] = &[
+            b'R', b'I', b'F', b'F', 0x10, 0x00, 0x00, 0x00, b'W', b'E', b'B', b'P', b'V', b'P',
+            b'8', b' ',
+        ];
+        let opus_bytes: &[u8] = &[0x4F, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00];
+        let aac_f1_bytes: &[u8] = &[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC];
+        let aac_f9_bytes: &[u8] = &[0xFF, 0xF9, 0x50, 0x80, 0x02, 0x1F, 0xFC];
+        let bad_bytes: &[u8] = b"texto falso no codec";
+
+        // 1. Sniffing MIME y matches_magic_bytes (válido / inválido)
+        assert_eq!(sniff_image_mime(avif_bytes), Some("image/avif"));
+        assert_eq!(sniff_image_mime(webp_bytes), Some("image/webp"));
+        assert_eq!(sniff_audio_mime(opus_bytes), Some("audio/opus"));
+        assert_eq!(sniff_audio_mime(aac_f1_bytes), Some("audio/aac"));
+        assert_eq!(sniff_audio_mime(aac_f9_bytes), Some("audio/aac"));
+        assert_eq!(sniff_audio_mime(webp_bytes), None);
+
+        assert_eq!(matches_magic_bytes("avif", avif_bytes), Some(true));
+        assert_eq!(matches_magic_bytes("avif", bad_bytes), Some(false));
+        assert_eq!(matches_magic_bytes("webp", webp_bytes), Some(true));
+        assert_eq!(matches_magic_bytes("webp", bad_bytes), Some(false));
+        assert_eq!(matches_magic_bytes("opus", opus_bytes), Some(true));
+        assert_eq!(matches_magic_bytes("opus", bad_bytes), Some(false));
+        assert_eq!(matches_magic_bytes("aac", aac_f1_bytes), Some(true));
+        assert_eq!(matches_magic_bytes("aac", aac_f9_bytes), Some(true));
+        assert_eq!(matches_magic_bytes("aac", bad_bytes), Some(false));
+
+        // 2. Evaluación completa de .koko válido e inválido para cada codec
+        let cases = [
+            ("image", "avif", "Imagen", avif_bytes, "image/avif"),
+            ("image", "webp", "Imagen", webp_bytes, "image/webp"),
+            ("audio", "opus", "Audio", opus_bytes, "audio/opus"),
+            ("audio", "aac", "Audio", aac_f1_bytes, "audio/aac"),
+            ("audio", "aac", "Audio", aac_f9_bytes, "audio/aac"),
+        ];
+        for (tipo, formato, field, valid_bytes, expected_mime) in cases {
+            let valid_b64 = encode_base64(valid_bytes);
+            let valid_src = format!(
+                "RIMA: CodecOk\nMANIFIESTO: Tipo[\"{}\"] | Formato[\"{}\"];\nRESIDUO: Tipo[\"{}\"] | Formato[\"{}\"] | {}[\"{}\"];\n",
+                tipo, formato, tipo, formato, field, valid_b64
+            );
+            let res = eval(&valid_src).expect("codec válido debe pasar");
+            let url = if tipo == "image" {
+                res.residuo_renderizable.as_deref()
+            } else {
+                res.residuo_audio.as_deref()
+            };
+            assert!(
+                url.is_some_and(|u| u.starts_with(&format!("data:{};base64,", expected_mime))),
+                "esperaba MIME {} para formato {}",
+                expected_mime,
+                formato
+            );
+
+            let bad_b64 = encode_base64(bad_bytes);
+            let invalid_src = format!(
+                "RIMA: CodecBad\nMANIFIESTO: Tipo[\"{}\"] | Formato[\"{}\"];\nRESIDUO: Tipo[\"{}\"] | Formato[\"{}\"] | {}[\"{}\"];\n",
+                tipo, formato, tipo, formato, field, bad_b64
+            );
+            let err = eval(&invalid_src).expect_err("magic bytes inválidos deben fallar");
+            assert!(matches!(err, EvalError::MagicBytesMismatch { .. }));
+        }
+    }
+
+    #[test]
+    fn test_nav_tree_hierarchy_and_auto_children() {
+        let src = r#"
+RIMA: NavHierarchyTest
+NODO: Raiz
+    Posicion: [0.0, 0.0, 0.0]
+    Icono: "🏛️"
+    Descripcion: "Nodo raíz"
+    Contenido: Texto["Inicio"]
+;
+NODO: Hijo_A | Padre: Raiz | Posicion: [0.3, -0.2, 1.0] | Icono: "⚔️" | Editable: false;
+NODO: Hijo_B | Padre: Raiz | Posicion: [0.5, 0.1, 1.0] | Contenido: Vacio;
+"#;
+        let res = eval(src).expect("árbol jerárquico válido debe pasar");
+        let tree = res.nav_tree.expect("debe construir nav_tree");
+        assert_eq!(tree.root_node.as_deref(), Some("Raiz"));
+        assert_eq!(tree.nodes.len(), 3);
+        let root = tree.nodes.iter().find(|n| n.id == "Raiz").unwrap();
+        assert_eq!(root.hijos, vec!["Hijo_A".to_string(), "Hijo_B".to_string()]);
+        let child_a = tree.nodes.iter().find(|n| n.id == "Hijo_A").unwrap();
+        assert_eq!(child_a.posicion.x, 0.3);
+        assert_eq!(child_a.posicion.y, -0.2);
+        assert_eq!(child_a.posicion.zoom, 1.0);
+        assert!(!child_a.editable);
+        let child_b = tree.nodes.iter().find(|n| n.id == "Hijo_B").unwrap();
+        assert_eq!(child_b.contenido, Some(NavContent::Vacio));
+        assert!(child_b.editable);
+    }
+
+    #[test]
+    fn test_nav_tree_rejects_cycle() {
+        let src = r#"
+RIMA: NavCycleTest
+NODO: A | Padre: B;
+NODO: B | Padre: A;
+"#;
+        let err = eval(src).expect_err("ciclo A -> B -> A debe fallar");
+        assert!(matches!(err, EvalError::NavCycleDetected { .. }));
+    }
+
+    #[test]
+    fn test_nav_tree_rejects_missing_residuo() {
+        let src = r#"
+RIMA: NavMissingResiduoTest
+NODO: Mapa | Contenido: Residuo["no_existe"];
+"#;
+        let err = eval(src).expect_err("residuo inexistente debe fallar");
+        assert!(matches!(
+            err,
+            EvalError::NavReferenceNotFound { ref kind, ref target, .. }
+            if kind == "Residuo" && target == "no_existe"
+        ));
+    }
+
+    #[test]
+    fn test_nav_tree_fractal_history_example() {
+        let src = include_str!("../../../examples/fractal_history.koko");
+        let res = eval(src).expect("examples/fractal_history.koko debe evaluar");
+        let tree = res
+            .nav_tree
+            .expect("fractal_history.koko debe tener nav_tree");
+        assert_eq!(tree.root_node.as_deref(), Some("Historia_Buenos_Aires"));
+        assert_eq!(tree.nodes.len(), 4);
+        let inv = tree
+            .nodes
+            .iter()
+            .find(|n| n.id == "Invasiones_Inglesas")
+            .unwrap();
+        assert_eq!(
+            inv.hijos,
+            vec![
+                "Primera_Invasion".to_string(),
+                "Segunda_Invasion".to_string()
+            ]
+        );
     }
 }

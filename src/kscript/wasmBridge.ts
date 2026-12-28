@@ -1,27 +1,17 @@
-// Puente WebAssembly (Rust korivm) ↔ TypeScript para K-Script / .koko v2.0 / v3.0.
+// Puente WebAssembly (Rust korivm) ↔ TypeScript para K-Script / .koko v2.0.
 // Usa el motor Rust WASM como primario y cae automáticamente a TS (evaluatorV2)
-// si el módulo WASM falla al cargar o instanciar, o si la característica requiere el motor v3.0 completo.
+// si el módulo WASM falla al cargar o instanciar.
 
 import initWasm, {
   eval_koko,
+  eval_koko_with_pk,
   korivm_version,
   type InitInput,
 } from './wasm/korivm';
-import * as korivmExports from './wasm/korivm';
-
-type EvalKokoWithPkFn = (source: string, expectedPkB64?: string) => string;
-
-const PK_VERIFIER_EXPORT = 'eval_koko_with_pk';
-
-function getEvalKokoWithPk(): EvalKokoWithPkFn | undefined {
-  const fn = (korivmExports as Record<string, unknown>)[PK_VERIFIER_EXPORT];
-  return typeof fn === 'function' ? (fn as EvalKokoWithPkFn) : undefined;
-}
 
 export function hasV3WasmSupport(): boolean {
-  return typeof getEvalKokoWithPk() === 'function';
+  return typeof eval_koko_with_pk === 'function';
 }
-
 import {
   decodeBase64,
   encodeBase64,
@@ -37,11 +27,13 @@ import {
   type Manifiesto,
   type Parametro,
   type RecursosBlock,
+  type ResiduoItem,
   type TelemetriaBlock,
   type TelemetriaLogEntry,
   type Vector8,
   type WeightsBlock,
 } from './ast';
+import type { KokoNavTree } from './navAst';
 import type { KokoUiTree } from './uiAst';
 import {
   evaluate as evaluateV2,
@@ -85,6 +77,7 @@ interface RawWasmSuccess {
   weights: WeightsBlock | null;
   layout?: LayoutSection[];
   uiTree?: KokoUiTree | null;
+  nav_tree?: KokoNavTree | null;
   manifiesto?: {
     tipo?: string | null;
     descripcion?: string | null;
@@ -117,6 +110,14 @@ interface RawWasmSuccess {
   residuo_renderizable?: string | null;
   residuo_audio?: string | null;
   residuo_3d?: string | null;
+  residuo_caption?: string | null;
+  residuo_items?: Array<{
+    tipo?: string | null;
+    mime?: string | null;
+    data_url?: string | null;
+    dataUrl?: string | null;
+    caption?: string | null;
+  }> | null;
   compressionStats?: CompressionStats | null;
   lastValue: Value;
   history: string[];
@@ -212,14 +213,20 @@ function mapWasmResponseToEvaluationResult(raw: RawWasmSuccess): EvaluationResul
   const payloadUrl = raw.residuo_renderizable ?? raw.residuo_audio ?? raw.residuo_3d;
   if (manifiesto?.tipo && payloadUrl) {
     const decoded = parseResiduoData(payloadUrl, manifiesto.tipo);
-    const magicOk = matchesMagicBytes(
-      manifiesto.tipo,
-      decoded?.bytes ?? new Uint8Array(0)
-    );
+    const bytes = decoded?.bytes ?? new Uint8Array(0);
+    const magicOk = matchesMagicBytes(manifiesto.tipo, bytes);
     if (magicOk === false) {
       throw new Error(
         `[eval] Magic Bytes mismatch: el archivo no es un ${manifiesto.tipo} válido`
       );
+    }
+    const fmt = manifiesto.formato?.trim().toLowerCase();
+    if (fmt === 'avif' || fmt === 'webp' || fmt === 'opus' || fmt === 'aac') {
+      if (matchesMagicBytes(fmt, bytes) !== true) {
+        throw new Error(
+          `[eval] Magic Bytes mismatch: el archivo no es un ${manifiesto.formato} válido`
+        );
+      }
     }
   }
 
@@ -246,6 +253,48 @@ function mapWasmResponseToEvaluationResult(raw: RawWasmSuccess): EvaluationResul
       }
     : undefined;
 
+  const residuoItems: ResiduoItem[] | undefined = Array.isArray(raw.residuo_items)
+    ? raw.residuo_items.map((item) => {
+        const dataUrl = item.data_url ?? item.dataUrl ?? undefined;
+        return {
+          ...(item.tipo != null ? { tipo: item.tipo } : {}),
+          ...(item.mime != null ? { mime: item.mime } : {}),
+          ...(dataUrl !== undefined ? { dataUrl } : {}),
+          ...(item.caption != null ? { caption: item.caption } : {}),
+        };
+      })
+    : undefined;
+
+  const indice: IndexBlock = raw.indice
+    ? {
+        modules: raw.indice.modules.map((m) => ({
+          ...m,
+          ...(m.descripcion != null ? { descripcion: m.descripcion } : {}),
+        })),
+      }
+    : { modules: [] };
+
+  const modulos: ModuloItem[] | undefined = Array.isArray(raw.modulos)
+    ? raw.modulos.map((m) => ({
+        ...m,
+        ...(m.descripcion != null ? { descripcion: m.descripcion } : {}),
+      }))
+    : undefined;
+
+  const historial: HistorialBlock | undefined = raw.historial
+    ? {
+        seeds: raw.historial.seeds,
+        ...(raw.historial.seedEntries
+          ? {
+              seedEntries: raw.historial.seedEntries.map((s) => ({
+                ...s,
+                ...(s.resumen != null ? { resumen: s.resumen } : {}),
+              })),
+            }
+          : {}),
+      }
+    : undefined;
+
   return {
     finalState: normalizeVector8(raw.finalState),
     poincareNorm: Number(raw.poincareNorm),
@@ -254,16 +303,33 @@ function mapWasmResponseToEvaluationResult(raw: RawWasmSuccess): EvaluationResul
     weights: raw.weights ?? undefined,
     layout: Array.isArray(raw.layout) ? raw.layout : [],
     ...(raw.uiTree ? { uiTree: raw.uiTree } : {}),
+    ...(raw.nav_tree
+      ? {
+          nav_tree: {
+            nodes: raw.nav_tree.nodes.map((n) => ({
+              id: n.id,
+              ...(n.padre != null ? { padre: n.padre } : {}),
+              posicion: { ...n.posicion },
+              ...(n.icono != null ? { icono: n.icono } : {}),
+              ...(n.descripcion != null ? { descripcion: n.descripcion } : {}),
+              ...(n.contenido != null ? { contenido: n.contenido } : {}),
+              hijos: Array.isArray(n.hijos) ? [...n.hijos] : [],
+              editable: Boolean(n.editable),
+            })),
+            ...(raw.nav_tree.root_node != null ? { root_node: raw.nav_tree.root_node } : {}),
+          },
+        }
+      : {}),
     ...(manifiesto ? { manifiesto } : {}),
-    indice: raw.indice ?? { modules: [] },
-    ...(raw.historial ? { historial: raw.historial } : {}),
+    indice,
+    ...(historial ? { historial } : {}),
     ...(recursosDeclarados ? { recursos_declarados: recursosDeclarados } : {}),
     ...(firma ? { firma } : {}),
     firmaVerificada: Boolean(raw.firmaVerificada),
     ...(Array.isArray(raw.composicion)
       ? { composicion: raw.composicion, capas: raw.composicion }
       : {}),
-    ...(Array.isArray(raw.modulos) ? { modulos: raw.modulos } : {}),
+    ...(modulos ? { modulos } : {}),
     ...(raw.telemetria ? { telemetria: raw.telemetria } : {}),
     historial_telemetria: Array.isArray(raw.historial_telemetria)
       ? raw.historial_telemetria.map((e, idx) => ({
@@ -284,6 +350,8 @@ function mapWasmResponseToEvaluationResult(raw: RawWasmSuccess): EvaluationResul
     residuo_renderizable: raw.residuo_renderizable ?? undefined,
     residuo_audio: raw.residuo_audio ?? undefined,
     residuo_3d: raw.residuo_3d ?? undefined,
+    ...(raw.residuo_caption != null ? { residuo_caption: raw.residuo_caption } : {}),
+    ...(residuoItems && residuoItems.length > 0 ? { residuo_items: residuoItems } : {}),
     ...(raw.compressionStats ? { compressionStats: raw.compressionStats } : {}),
     lastValue: raw.lastValue ?? { kind: 'Null' },
     history: Array.isArray(raw.history) ? raw.history : [],
@@ -385,12 +453,11 @@ export async function evaluateKokoWasmWithMeta(
 ): Promise<WasmEvaluationMeta> {
   const expectedPublicKey =
     pkOrOptions instanceof Uint8Array ? pkOrOptions : pkOrOptions?.expectedPublicKey;
-  const hasV3 = hasV3WasmSupport();
   const hasRuntimeCapabilities =
     pkOrOptions !== undefined &&
     !(pkOrOptions instanceof Uint8Array) &&
     pkOrOptions.runtimeCapabilities !== undefined;
-  const usesComposablesOrV3 =
+  if (
     hasRuntimeCapabilities ||
     source.includes('COMPOSICION') ||
     source.includes('MODULO') ||
@@ -406,15 +473,8 @@ export async function evaluateKokoWasmWithMeta(
     /\bTELEMETR[IÍ]A\s*:/i.test(source) ||
     /\bCodificaci[oó]n\s*\[/i.test(source) ||
     /\bUi\s*:/i.test(source) ||
-    /\[(?:\^|\^S|<\||<\|T|□|\|>|v)\]/.test(source);
-  const usesV3Directives =
-    source.includes('MANIFIESTO') ||
-    source.includes('FIRMA') ||
-    /^\s*RESIDUO\s*:/im.test(source) ||
-    /Tipo\s*\[\s*"(?:audio|3d|composicion|modulos|design-system|app)"/i.test(source) ||
-    /\b(?:Audio|Modelo)\s*\[/i.test(source);
-
-  if (usesComposablesOrV3 || (!hasV3 && usesV3Directives)) {
+    /\[(?:\^|\^S|<\||<\|T|□|\|>|v)\]/.test(source)
+  ) {
     return evaluateWithTsFallback(source, pkOrOptions);
   }
 
@@ -424,10 +484,9 @@ export async function evaluateKokoWasmWithMeta(
     const t0 = nowMs();
     let jsonStr: string;
     try {
-      const evalWithPk = getEvalKokoWithPk();
       jsonStr =
-        expectedPublicKey && evalWithPk
-          ? evalWithPk(source, encodeBase64(expectedPublicKey))
+        expectedPublicKey && typeof eval_koko_with_pk === 'function'
+          ? eval_koko_with_pk(source, encodeBase64(expectedPublicKey))
           : eval_koko(source);
     } catch (wasmTrap) {
       wasmReady = false;

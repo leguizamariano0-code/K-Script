@@ -1,0 +1,40 @@
+RIMA: FractalHistoryDemo
+
+VERSION: "3.2.0-fractal-nav";
+AUTOR: "Kokomari Studio";
+
+MANIFIESTO: Tipo["image"] | Descripcion["Árbol de navegación fractal sobre la historia de Buenos Aires"] | Icono["map"] | Formato["png"];
+
+INVARIANT: Etica >= 0.85;
+INVARIANT: Incertidumbre <= 0.50;
+
+FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.852 | 0.963;
+
+TOPOLOGICOS: Nombre["Historia de Buenos Aires"] | Paleta["#af9aca"] | Acento["#e94e5a"] | Fondo["#E3E0D2"];
+
+RESIDUO: Id["mapa_primera_invasion"] | Tipo["image"] | Caption["Mapa esquemático del desembarco de 1806 en Quilmes"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasCX6QAAAABJRU5ErkJggg=="];
+
+NODO: Historia_Buenos_Aires
+    Posicion: [0.0, 0.0, 0.0]
+    Icono: "🏛️"
+    Descripcion: "Historia de Buenos Aires desde sus orígenes hasta la consolidación nacional"
+    Contenido: Texto["Línea de conocimiento fractal sobre hitos clave de la ciudad de Buenos Aires."]
+    Editable: true
+;
+
+NODO: Invasiones_Inglesas
+    Padre: Historia_Buenos_Aires
+    Posicion: [0.3, -0.2, 1.0]
+    Icono: "⚔️"
+    Descripcion: "Invasiones inglesas en Buenos Aires (1806-1807)"
+    Contenido: Texto["Las invasiones inglesas fueron dos intentos británicos de ocupar el Río de la Plata."]
+    Editable: true
+;
+
+NODO: Primera_Invasion | Padre: Invasiones_Inglesas | Posicion: [0.25, -0.15, 2.0] | Icono: "🏴" | Descripcion: "Primera invasión inglesa (1806)" | Contenido: Residuo["mapa_primera_invasion"] | Editable: false;
+
+NODO: Segunda_Invasion | Padre: Invasiones_Inglesas | Posicion: [0.45, -0.28, 2.0] | Icono: "🛡️" | Descripcion: "Segunda invasión inglesa y defensa de Buenos Aires (1807)" | Contenido: Texto["La defensa popular de 1807 obligó a la rendición del ejército de Whitelocke."] | Editable: true;
+
+RESONANCIA: Vector[0.3500, 0.2500, 0.4500, 0.2000, 0.9600, 0.4000, 0.5280, 0.0800];
+
+PESOS: Topologicos[0.40] | Causales[0.20] | Resonancia[0.40] | Interferencia[0.00];

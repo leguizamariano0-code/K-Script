@@ -11,117 +11,11 @@
 //   resonancia, residuo).
 // - Cada nodo puede llevar `Span` para mensajes de error precisos.
 
-import { Blake3 } from '../koko/crypto';
+import type { NavNode } from './navAst';
 import type { KokoUiSection } from './uiAst';
+import { Blake3 } from '../koko/crypto';
 
 export type Vector8 = [number, number, number, number, number, number, number, number];
-
-export function computeModuleHash(recurso: string): string {
-  const bytes = new TextEncoder().encode(recurso);
-  return `blake3:${Blake3.hex(bytes)}`;
-}
-
-export function normalizeBlake3Hash(raw: string): string {
-  const trimmed = raw.trim().toLowerCase();
-  return trimmed.startsWith('blake3:') ? trimmed.slice(7) : trimmed;
-}
-
-export function normalizeBlake3Prefixed(raw: string): string {
-  const norm = normalizeBlake3Hash(raw);
-  return norm ? `blake3:${norm}` : '';
-}
-
-export function computeIndiceRoot(indice: IndexBlock): string {
-  const sorted = [...indice.modules].sort((a, b) => a.name.localeCompare(b.name));
-  const canonical = sorted
-    .map(
-      (entry) =>
-        `${entry.name}=${normalizeBlake3Hash(entry.hash)}|deps:[${(entry.deps ?? []).join(',')}]`
-    )
-    .join('\n');
-  const bytes = new TextEncoder().encode(canonical);
-  return `blake3:${Blake3.hex(bytes)}`;
-}
-
-export function parseMemoryBudgetBytes(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const upper = trimmed.toUpperCase();
-  const suffixes: Array<[string, number]> = [
-    ['TIB', 1024 ** 4],
-    ['TB', 1024 ** 4],
-    ['GIB', 1024 ** 3],
-    ['GB', 1024 ** 3],
-    ['MIB', 1024 ** 2],
-    ['MB', 1024 ** 2],
-    ['KIB', 1024],
-    ['KB', 1024],
-    ['B', 1],
-  ];
-  for (const [suffix, mult] of suffixes) {
-    if (upper.endsWith(suffix)) {
-      const numStr = upper.slice(0, upper.length - suffix.length).trim();
-      if (!numStr) return null;
-      const val = Number.parseFloat(numStr);
-      if (!Number.isFinite(val) || val < 0) return null;
-      return Math.round(val * mult);
-    }
-  }
-  return null;
-}
-
-export function parseCpuPercent(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const numStr = (trimmed.endsWith('%') ? trimmed.slice(0, -1) : trimmed).trim();
-  if (!numStr) return null;
-  const val = Number.parseFloat(numStr);
-  if (!Number.isFinite(val) || val < 0 || val > 100) return null;
-  return val;
-}
-
-export function canonicalSeedPayload(seed: Seed): string {
-  const lines: string[] = [
-    'SEED_V1',
-    `id:${seed.id ?? ''}`,
-    `target:${normalizeBlake3Prefixed(seed.target)}`,
-    `before_root:${normalizeBlake3Prefixed(seed.before_root)}`,
-    `after_root:${normalizeBlake3Prefixed(seed.after_root)}`,
-    `changelog:${seed.changelog}`,
-    `changes:${seed.changes.length}`,
-  ];
-  for (const c of seed.changes) {
-    lines.push(
-      `change:${c.module}|${normalizeBlake3Prefixed(c.hash_old)}|${normalizeBlake3Prefixed(c.hash_new)}|${c.patch}`
-    );
-  }
-  return lines.join('\n');
-}
-
-export function formatBytesHuman(bytes: number): string {
-  const TB = 1024 ** 4;
-  const GB = 1024 ** 3;
-  const MB = 1024 ** 2;
-  const KB = 1024;
-  if (bytes === 0) return '0B';
-  for (const [unit, label] of [
-    [TB, 'TB'],
-    [GB, 'GB'],
-    [MB, 'MB'],
-    [KB, 'KB'],
-  ] as const) {
-    if (bytes >= unit) {
-      if (bytes % unit === 0) {
-        return `${bytes / unit}${label}`;
-      }
-      const val = bytes / unit;
-      const formatted = val.toFixed(1);
-      const trimmed = formatted.replace(/\.0$/, '');
-      return `${trimmed}${label}`;
-    }
-  }
-  return `${bytes}B`;
-}
 
 /// Posición en el archivo fuente para mensajes de error.
 export interface Span {
@@ -379,6 +273,23 @@ export function sniffImageMime(bytes: Uint8Array): string | null {
   ) {
     return 'image/webp';
   }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x00 &&
+    bytes[2] === 0x00 &&
+    bytes[3] === 0x1c &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70 &&
+    bytes[8] === 0x61 &&
+    bytes[9] === 0x76 &&
+    bytes[10] === 0x69 &&
+    bytes[11] === 0x66
+  ) {
+    return 'image/avif';
+  }
   if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
     return 'image/bmp';
   }
@@ -389,7 +300,7 @@ export function sniffImageMime(bytes: Uint8Array): string | null {
   return null;
 }
 
-/// Detecta MIME type de audio a partir de magic bytes (RIFF/WAV, OggS, ID3/FFFB MP3).
+/// Detecta MIME type de audio a partir de magic bytes (RIFF/WAV, OggS/Opus, OggS, ID3/FFFB MP3, ADTS AAC).
 export function sniffAudioMime(bytes: Uint8Array): string | null {
   const isWebp =
     bytes.length >= 12 &&
@@ -412,6 +323,17 @@ export function sniffAudioMime(bytes: Uint8Array): string | null {
     return 'audio/wav';
   }
   if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x67 &&
+    bytes[2] === 0x67 &&
+    bytes[3] === 0x53 &&
+    bytes[4] === 0x00 &&
+    bytes[5] === 0x02
+  ) {
+    return 'audio/opus';
+  }
+  if (
     bytes.length >= 4 &&
     bytes[0] === 0x4f &&
     bytes[1] === 0x67 &&
@@ -427,6 +349,9 @@ export function sniffAudioMime(bytes: Uint8Array): string | null {
       (bytes[1] === 0xfb || bytes[1] === 0xf3 || bytes[1] === 0xf2 || bytes[1] === 0xfa))
   ) {
     return 'audio/mpeg';
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] === 0xf1 || bytes[1] === 0xf9)) {
+    return 'audio/aac';
   }
   return null;
 }
@@ -487,10 +412,54 @@ export function sniff3dMime(bytes: Uint8Array): string | null {
   return null;
 }
 
-/// Verifica que los primeros bytes (Magic Bytes) coincidan con el `Tipo` del Manifiesto.
+/// Verifica que los primeros bytes (Magic Bytes) coincidan con el `Tipo` o `Formato` del Manifiesto.
 /// Retorna `true` si coincide, `false` si hay mismatch, o `null` si el tipo no exige firma binaria.
 export function matchesMagicBytes(tipo: string, bytes: Uint8Array): boolean | null {
   const t = tipo.trim().toLowerCase();
+  const isAvif =
+    bytes.length >= 12 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x00 &&
+    bytes[2] === 0x00 &&
+    bytes[3] === 0x1c &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70 &&
+    bytes[8] === 0x61 &&
+    bytes[9] === 0x76 &&
+    bytes[10] === 0x69 &&
+    bytes[11] === 0x66;
+  const isWebp =
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50;
+  if (t === 'avif' || t === 'image/avif') {
+    return isAvif;
+  }
+  if (t === 'webp' || t === 'image/webp') {
+    return isWebp;
+  }
+  if (t === 'opus' || t === 'audio/opus') {
+    return (
+      bytes.length >= 6 &&
+      bytes[0] === 0x4f &&
+      bytes[1] === 0x67 &&
+      bytes[2] === 0x67 &&
+      bytes[3] === 0x53 &&
+      bytes[4] === 0x00 &&
+      bytes[5] === 0x02
+    );
+  }
+  if (t === 'aac' || t === 'audio/aac') {
+    return bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] === 0xf1 || bytes[1] === 0xf9);
+  }
   if (t === 'image' || t.startsWith('image/')) {
     const isPng =
       bytes.length >= 4 &&
@@ -508,18 +477,8 @@ export function matchesMagicBytes(tipo: string, bytes: Uint8Array): boolean | nu
       bytes[3] === 0x38 &&
       (bytes[4] === 0x37 || bytes[4] === 0x39) &&
       bytes[5] === 0x61;
-    const isWebp =
-      bytes.length >= 12 &&
-      bytes[0] === 0x52 &&
-      bytes[1] === 0x49 &&
-      bytes[2] === 0x46 &&
-      bytes[3] === 0x46 &&
-      bytes[8] === 0x57 &&
-      bytes[9] === 0x45 &&
-      bytes[10] === 0x42 &&
-      bytes[11] === 0x50;
     const isBmp = bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d;
-    return isPng || isJpg || isGif || isWebp || isBmp;
+    return isPng || isJpg || isGif || isWebp || isAvif || isBmp;
   }
   if (t === 'audio' || t.startsWith('audio/')) {
     return sniffAudioMime(bytes) !== null;
@@ -687,6 +646,82 @@ export interface Manifiesto {
   codificacion?: string;
 }
 
+/// Presupuesto declarado de recursos en Capa 0 (`RECURSOS:`).
+export interface RecursosBlock {
+  memoriaMax?: string;
+  gpuMax?: string;
+  cpuMax?: string;
+}
+
+const MEMORY_SUFFIXES: ReadonlyArray<readonly [string, number]> = [
+  ['TIB', 1024 ** 4],
+  ['TB', 1024 ** 4],
+  ['GIB', 1024 ** 3],
+  ['GB', 1024 ** 3],
+  ['MIB', 1024 ** 2],
+  ['MB', 1024 ** 2],
+  ['KIB', 1024],
+  ['KB', 1024],
+  ['B', 1],
+];
+
+/// Parsea un presupuesto de memoria (`B`, `KB`, `MB`, `GB`, `TB`) a bytes (base 1024).
+export function parseMemoryBudgetBytes(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+  for (const [suffix, mult] of MEMORY_SUFFIXES) {
+    if (upper.endsWith(suffix)) {
+      const numStr = upper.slice(0, upper.length - suffix.length).trim();
+      if (!numStr || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(numStr)) {
+        return null;
+      }
+      const val = Number(numStr);
+      if (!Number.isFinite(val) || val < 0) return null;
+      return Math.round(val * mult);
+    }
+  }
+  return null;
+}
+
+/// Parsea un límite porcentual de CPU (ej. `"50%"`) en el rango `[0, 100]`.
+export function parseCpuPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const numStr = trimmed.endsWith('%') ? trimmed.slice(0, -1).trim() : trimmed;
+  if (!numStr || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(numStr)) {
+    return null;
+  }
+  const val = Number(numStr);
+  if (!Number.isFinite(val) || val < 0 || val > 100) return null;
+  return val;
+}
+
+/// Formatea un tamaño en bytes a etiqueta compacta (`"512KB"`, `"128MB"`, `"2GB"`).
+export function formatBytesHuman(bytes: number): string {
+  const TB = 1024 ** 4;
+  const GB = 1024 ** 3;
+  const MB = 1024 ** 2;
+  const KB = 1024;
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0B';
+  const units: ReadonlyArray<readonly [number, string]> = [
+    [TB, 'TB'],
+    [GB, 'GB'],
+    [MB, 'MB'],
+    [KB, 'KB'],
+  ];
+  for (const [unit, label] of units) {
+    if (bytes >= unit) {
+      if (bytes % unit === 0) {
+        return `${bytes / unit}${label}`;
+      }
+      const formatted = (bytes / unit).toFixed(1).replace(/\.0$/, '');
+      return `${formatted}${label}`;
+    }
+  }
+  return `${Math.round(bytes)}B`;
+}
+
 /// Sello criptográfico post-cuántico en Capa 0 (`FIRMA`).
 export interface FirmaBlock {
   algoritmo: string;
@@ -703,28 +738,6 @@ export interface CapaItem {
   recurso: string;
 }
 
-export interface ModuloItem {
-  nombre: string;
-  tipo: string;
-  lazy: boolean;
-  sandbox: boolean;
-  z: number;
-  recurso: string;
-  modo?: string;
-  hash?: string;
-  capacidades: string[];
-  puede_llamar: string[];
-  no_puede_llamar: string[];
-  restringido: boolean;
-  activo?: boolean;
-  estado?: 'activo' | 'dormido_lazy' | 'failed';
-  executionTarget?: 'worker' | 'main';
-  workerId?: string;
-  durationMs?: number;
-  error?: string;
-  error_sandbox?: string;
-}
-
 export interface ModuleEntry {
   name: string;
   hash: string;
@@ -733,6 +746,7 @@ export interface ModuleEntry {
   capacidades: string[];
   puede_llamar: string[];
   no_puede_llamar: string[];
+  descripcion?: string;
 }
 
 export interface IndexBlock {
@@ -754,11 +768,26 @@ export interface Seed {
   changes: SeedChange[];
   firma?: FirmaBlock;
   changelog: string;
+  /** Resumen semántico opcional (v3.1 AI-friendly metadata). Fuera del payload firmado `SEED_V1`. */
+  resumen?: string;
+}
+
+export interface ResiduoItem {
+  tipo?: string;
+  mime?: string;
+  dataUrl?: string;
+  caption?: string;
 }
 
 export interface HistorialBlock {
   seeds: string[];
   seedEntries?: Seed[];
+}
+
+export interface ModuleCallExpr {
+  module: string;
+  action: string;
+  requiredCapability?: string;
 }
 
 export interface TelemetriaDestino {
@@ -802,18 +831,17 @@ export interface TelemetriaLogEntry {
 }
 
 export function buildTelemetriaWhitelist(
-  destinos: TelemetriaDestino[],
-  datosPermitidos: DatoPermitido[],
-  datosProhibidos: string[]
+  destinos: readonly TelemetriaDestino[],
+  datosPermitidos: readonly DatoPermitido[],
+  datosProhibidos: readonly string[]
 ): TelemetriaWhitelistEntry[] {
   const whitelist: TelemetriaWhitelistEntry[] = [];
+  const prohibitedLower = new Set(datosProhibidos.map((p) => p.trim().toLowerCase()));
   for (const dato of datosPermitidos) {
     const datoName = dato.nombre.trim();
-    if (!datoName) continue;
-    const isProhibited = datosProhibidos.some(
-      (p) => p.trim().toLowerCase() === datoName.toLowerCase()
-    );
-    if (isProhibited) continue;
+    if (!datoName || prohibitedLower.has(datoName.toLowerCase())) {
+      continue;
+    }
     for (const dest of destinos) {
       const url = dest.url.trim();
       if (!url) continue;
@@ -827,16 +855,74 @@ export function buildTelemetriaWhitelist(
   return whitelist;
 }
 
-export interface RecursosBlock {
-  memoriaMax?: string;
-  gpuMax?: string;
-  cpuMax?: string;
+export function computeModuleHash(recurso: string): string {
+  const bytes = new TextEncoder().encode(recurso);
+  return `blake3:${Blake3.hex(bytes)}`;
 }
 
-export interface ModuleCallExpr {
-  module: string;
-  action: string;
-  requiredCapability?: string;
+export function normalizeBlake3Hash(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  return lower.startsWith('blake3:') ? lower.slice(7) : lower;
+}
+
+export function normalizeBlake3Prefixed(raw: string): string {
+  const hex = normalizeBlake3Hash(raw);
+  return hex.length === 0 ? '' : `blake3:${hex}`;
+}
+
+export function computeIndiceRoot(indice: IndexBlock): string {
+  const entries = [...indice.modules].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  );
+  const canonical = entries
+    .map(
+      (entry) =>
+        `${entry.name}=${normalizeBlake3Hash(entry.hash)}|deps:[${entry.deps.join(',')}]`
+    )
+    .join('\n');
+  const bytes = new TextEncoder().encode(canonical);
+  return `blake3:${Blake3.hex(bytes)}`;
+}
+
+// Nota v3.1: `resumen` queda fuera de `SEED_V1` para preservar firmas ML-DSA-44 existentes.
+export function canonicalSeedPayload(seed: Seed): string {
+  const lines: string[] = [
+    'SEED_V1',
+    `id:${seed.id ?? ''}`,
+    `target:${normalizeBlake3Prefixed(seed.target)}`,
+    `before_root:${normalizeBlake3Prefixed(seed.before_root)}`,
+    `after_root:${normalizeBlake3Prefixed(seed.after_root)}`,
+    `changelog:${seed.changelog}`,
+    `changes:${seed.changes.length}`,
+  ];
+  for (const c of seed.changes) {
+    lines.push(
+      `change:${c.module}|${normalizeBlake3Prefixed(c.hash_old)}|${normalizeBlake3Prefixed(c.hash_new)}|${c.patch}`
+    );
+  }
+  return lines.join('\n');
+}
+
+export interface ModuloItem {
+  nombre: string;
+  tipo: string;
+  lazy: boolean;
+  sandbox: boolean;
+  z: number;
+  recurso: string;
+  modo?: string;
+  activo?: boolean;
+  estado?: 'activo' | 'dormido_lazy' | 'failed';
+  error?: string;
+  executionTarget?: 'main' | 'worker';
+  workerId?: string;
+  durationMs?: number;
+  hash?: string;
+  capacidades: string[];
+  puede_llamar: string[];
+  no_puede_llamar: string[];
+  restringido: boolean;
+  descripcion?: string;
 }
 
 /// Item topológico de la Capa 1: `Nombre[Hello World]`
@@ -960,8 +1046,11 @@ export type StatementKind =
   // ---- Koko v2.0 — Pesos ----
   | { kind: 'Weights'; weights: WeightsBlock }
 
-  // ---- Koko v3.0 — UI / Ayni ----
-  | { kind: 'UiSection'; section: KokoUiSection };
+  // ---- Koko v2.0 — UI / K-CSS (Fase A) ----
+  | { kind: 'UiSection'; section: KokoUiSection }
+
+  // ---- Koko v3.2 — Navegación Fractal (Fase 3.2.a) ----
+  | { kind: 'Nodo'; node: NavNode };
 
 /// Un statement con su span.
 export type Statement = Spanned<StatementKind>;

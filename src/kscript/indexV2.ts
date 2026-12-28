@@ -1,8 +1,13 @@
-// Módulo `indexV2`: Barrel del pipeline K-Script / .koko v2.0 & v3.0 (Ayni / E.1-E.5).
+// Módulo `indexV2`: Barrel del pipeline K-Script / .koko v2.0.
 // Se expone desde `src/kscript/index.ts` bajo el namespace `kScriptV2` para no
 // colisionar con los exports v1.1 (`Statement`, `KScriptProgram`, `CommandNode`, etc.).
+//
+// Uso:
+//   import { kScriptV2 } from './kscript';
+//   const rima = kScriptV2.parse(src);
+//   const result = kScriptV2.evaluate(rima);
 
-// ---- AST v2.0 / v3.0 (contrato de datos) ----
+// ---- AST v2.0 (contrato de datos) ----
 export type {
   Span,
   Spanned,
@@ -11,6 +16,7 @@ export type {
   NamedParam,
   Parametro,
   ResiduoData,
+  ResiduoItem,
   BinaryOperator,
   Modificador,
   Tiempo,
@@ -24,19 +30,14 @@ export type {
   InvariantExpr,
   FirmaBlock,
   Manifiesto,
-  CapaItem,
-  ModuloItem,
   ModuleEntry,
   IndexBlock,
   SeedChange,
   Seed,
   HistorialBlock,
-  TelemetriaDestino,
-  DatoPermitido,
-  TelemetriaWhitelistEntry,
-  TelemetriaBlock,
-  TelemetriaLogEntry,
   RecursosBlock,
+  CapaItem,
+  ModuloItem,
   ModuleCallExpr,
   TopologyItem,
   ReferenciaBlock,
@@ -47,6 +48,11 @@ export type {
   HarmonicEntry,
   WeightsBlock,
   Vector8,
+  TelemetriaDestino,
+  DatoPermitido,
+  TelemetriaWhitelistEntry,
+  TelemetriaBlock,
+  TelemetriaLogEntry,
   StatementKind,
   Statement,
   FileVersion,
@@ -76,18 +82,18 @@ export {
   sniff3dMime,
   matchesMagicBytes,
   parseResiduoData,
+  parseMemoryBudgetBytes,
+  parseCpuPercent,
+  formatBytesHuman,
   computeModuleHash,
   normalizeBlake3Hash,
   normalizeBlake3Prefixed,
   computeIndiceRoot,
-  parseMemoryBudgetBytes,
-  parseCpuPercent,
   canonicalSeedPayload,
-  formatBytesHuman,
   buildTelemetriaWhitelist,
 } from './ast';
 
-// ---- UI AST & Tokens Ayni (v3.0) ----
+// ---- UI AST v2.0 (Fase A: Rosa de los Vientos + Aire + Ui:) ----
 export type {
   WindRoseSlot,
   AirScale,
@@ -119,6 +125,21 @@ export {
   buildUiTreeFromSections,
 } from './uiAst';
 
+// ---- Navigation AST v3.2.a (Fractal Navigation: NODO:) ----
+export type {
+  NavPosition,
+  NavContent,
+  NavNode,
+  KokoNavTree,
+} from './navAst';
+
+export {
+  createDefaultNavPosition,
+  createEmptyNavNode,
+  cloneNavNode,
+} from './navAst';
+
+// ---- UI Tokens v2.0 (Fase B: Vibes + Modificadores críticos Ayni) ----
 export type {
   VibeName,
   VibeTokens,
@@ -171,44 +192,45 @@ export {
 // ---- Parser v2.0 ----
 export { ParserV2, ParseError, parse, parse as parseV2 } from './parserV2';
 
-// ---- Evaluator v2.0 / v3.0 ----
+// ---- Evaluator v2.0 ----
 export type {
   Value,
   EvalErrorDetail,
   ExecutionContext,
   EvaluationResult,
   SnapshotRecord,
-  RuntimeCapabilities,
-  WorkerExecutionStats,
   EvaluateOptions,
+  RuntimeCapabilities,
   LayoutTree,
   CompressionStats,
-  NetworkTelemetryRequest,
-  TelemetryEnforcementOptions,
+  WorkerExecutionStats,
   SeedErrorCode,
   Koko,
   CreateSeedOptions,
+  NetworkTelemetryRequest,
+  TelemetryEnforcementOptions,
 } from './evaluatorV2';
 
 export {
   Evaluator,
   EvalError,
+  SeedError,
   evaluate,
   evaluate as evaluateV2,
   evaluateAsync,
+  evaluateAsync as evaluateV2Async,
   rollback,
+  authorizeModuleAction,
+  authorizeNetworkRequest,
+  normalizeTelemetryUrlBase,
+  telemetryDestinationMatches,
+  telemetryProtocolMatches,
+  telemetryValueInRange,
   registerDesignSystem,
   getBuiltinDesignSystems,
   createContext,
   normalizeSolfeggio,
   valueKindName,
-  authorizeModuleAction,
-  normalizeTelemetryUrlBase,
-  telemetryDestinationMatches,
-  telemetryProtocolMatches,
-  telemetryValueInRange,
-  authorizeNetworkRequest,
-  SeedError,
   createKokoFromSource,
   createKokoFromRima,
   verifySeedSignature,
@@ -216,31 +238,7 @@ export {
   createSeed,
 } from './evaluatorV2';
 
-// ---- Telemetría / Interceptor de Red (E.5) ----
-export type {
-  NetworkApiKind,
-  TelemetryGuardOptions,
-  TelemetryGuardController,
-  StudioTelemetrySessionSnapshot,
-  ExtractedPayloadInfo,
-} from './networkInterceptor';
-
-export {
-  extractTelemetryPayloadInfo,
-  installTelemetryNetworkGuard,
-  withTelemetryNetworkGuard,
-  getStudioTelemetrySnapshot,
-  subscribeTelemetrySession,
-  recordStudioTelemetryEntry,
-  activateStudioTelemetrySession,
-  applyStudioTelemetryConsent,
-  revokeAllStudioTelemetryPermissions,
-  deactivateStudioTelemetryGuard,
-  getRecentTelemetryTraffic,
-  probeTelemetryRequestThroughGuard,
-} from './networkInterceptor';
-
-// ---- Web Workers Reales (E.3) ----
+// ---- Runtime de Web Workers Reales (Fase E.3) ----
 export type {
   WorkerStatus,
   WorkerInitialState,
@@ -254,8 +252,8 @@ export type {
 
 export {
   IsolatedWorkerCrashError,
-  runHeavyCpuWorkload,
   compileWasmModule,
+  runHeavyCpuWorkload,
   spawnModuleWorker,
   sendToWorker,
   killWorker,
@@ -279,3 +277,27 @@ export {
   getCompiledWasmModule,
   hasV3WasmSupport,
 } from './wasmBridge';
+
+// ---- Interceptor de Red Declarativo (Fase E.5.b) ----
+export type {
+  NetworkApiKind,
+  TelemetryGuardOptions,
+  TelemetryGuardController,
+  StudioTelemetrySessionSnapshot,
+  ExtractedPayloadInfo,
+} from './networkInterceptor';
+
+export {
+  installTelemetryNetworkGuard,
+  withTelemetryNetworkGuard,
+  extractTelemetryPayloadInfo,
+  getStudioTelemetrySnapshot,
+  subscribeTelemetrySession,
+  recordStudioTelemetryEntry,
+  activateStudioTelemetrySession,
+  applyStudioTelemetryConsent,
+  revokeAllStudioTelemetryPermissions,
+  deactivateStudioTelemetryGuard,
+  getRecentTelemetryTraffic,
+  probeTelemetryRequestThroughGuard,
+} from './networkInterceptor';

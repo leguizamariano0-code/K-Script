@@ -21,6 +21,36 @@ export function eval_koko(source) {
 }
 
 /**
+ * Evalúa código `.koko` v2.0 exigiendo opcionalmente una llave pública ML-DSA-44 en Base64.
+ * @param {string} source
+ * @param {string} pk_b64
+ * @returns {string}
+ */
+export function eval_koko_with_pk(source, pk_b64) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(pk_b64, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.eval_koko_with_pk(ptr0, len0, ptr1, len1);
+        deferred3_0 = ret[0];
+        deferred3_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * Versión del runtime Kori VM compilado en WASM.
  * @returns {string}
  */

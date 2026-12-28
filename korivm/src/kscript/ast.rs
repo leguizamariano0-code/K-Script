@@ -11,6 +11,7 @@
 //!   resonancia, residuo).
 //! - Cada nodo puede llevar `Span` para mensajes de error precisos.
 
+use crate::kscript::nav_ast::NavNode;
 use crate::kscript::ui_ast::KokoUiSection;
 use std::fmt;
 
@@ -329,7 +330,7 @@ pub fn strip_firma_from_koko_source(source: &str) -> String {
     kept_lines.join("\n").trim().to_string()
 }
 
-/// Detecta MIME type de imagen a partir de magic bytes.
+/// Detecta MIME type de imagen a partir de magic bytes (PNG, JPEG, GIF, WebP, AVIF, BMP, SVG).
 pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("image/png");
@@ -342,6 +343,10 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
+    }
+    if bytes.len() >= 12 && bytes[0..4] == [0x00, 0x00, 0x00, 0x1C] && &bytes[4..12] == b"ftypavif"
+    {
+        return Some("image/avif");
     }
     if bytes.starts_with(b"BM") {
         return Some("image/bmp");
@@ -356,12 +361,15 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Detecta MIME type de audio a partir de magic bytes (RIFF/WAV, OggS, ID3/FFFB MP3).
+/// Detecta MIME type de audio a partir de magic bytes (RIFF/WAV, OggS/Opus, OggS, ID3/FFFB MP3, ADTS AAC).
 pub fn sniff_audio_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x52, 0x49, 0x46, 0x46])
         && !(bytes.len() >= 12 && &bytes[8..12] == b"WEBP")
     {
         return Some("audio/wav");
+    }
+    if bytes.starts_with(&[0x4F, 0x67, 0x67, 0x53, 0x00, 0x02]) {
+        return Some("audio/opus");
     }
     if bytes.starts_with(&[0x4F, 0x67, 0x67, 0x53]) {
         return Some("audio/ogg");
@@ -370,6 +378,9 @@ pub fn sniff_audio_mime(bytes: &[u8]) -> Option<&'static str> {
         || (bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1], 0xFB | 0xF3 | 0xF2 | 0xFA))
     {
         return Some("audio/mpeg");
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1], 0xF1 | 0xF9) {
+        return Some("audio/aac");
     }
     None
 }
@@ -416,24 +427,38 @@ pub fn sniff_3d_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Verifica que los primeros bytes (Magic Bytes) coincidan con el `Tipo` del Manifiesto.
+/// Verifica que los primeros bytes (Magic Bytes) coincidan con el `Tipo` o `Formato` del Manifiesto.
 /// Retorna `Some(true)` si coincide, `Some(false)` si hay mismatch, o `None` si el tipo
 /// no exige firma binaria específica.
 pub fn matches_magic_bytes(tipo: &str, bytes: &[u8]) -> Option<bool> {
     let t = tipo.trim().to_lowercase();
-    if t == "image" || t.starts_with("image/") {
-        let is_png = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
-        let is_jpg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
-        let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
-        let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
-        let is_bmp = bytes.starts_with(b"BM");
-        Some(is_png || is_jpg || is_gif || is_webp || is_bmp)
-    } else if t == "audio" || t.starts_with("audio/") {
-        Some(sniff_audio_mime(bytes).is_some())
-    } else if t == "3d" || t.starts_with("model/") {
-        Some(sniff_3d_mime(bytes).is_some())
-    } else {
-        None
+    match t.as_str() {
+        "avif" | "image/avif" => Some(
+            bytes.len() >= 12
+                && bytes[0..4] == [0x00, 0x00, 0x00, 0x1C]
+                && &bytes[4..12] == b"ftypavif",
+        ),
+        "webp" | "image/webp" => {
+            Some(bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        }
+        "opus" | "audio/opus" => Some(bytes.starts_with(&[0x4F, 0x67, 0x67, 0x53, 0x00, 0x02])),
+        "aac" | "audio/aac" => {
+            Some(bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1], 0xF1 | 0xF9))
+        }
+        _ if t == "image" || t.starts_with("image/") => {
+            let is_png = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
+            let is_jpg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+            let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+            let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+            let is_avif = bytes.len() >= 12
+                && bytes[0..4] == [0x00, 0x00, 0x00, 0x1C]
+                && &bytes[4..12] == b"ftypavif";
+            let is_bmp = bytes.starts_with(b"BM");
+            Some(is_png || is_jpg || is_gif || is_webp || is_avif || is_bmp)
+        }
+        _ if t == "audio" || t.starts_with("audio/") => Some(sniff_audio_mime(bytes).is_some()),
+        _ if t == "3d" || t.starts_with("model/") => Some(sniff_3d_mime(bytes).is_some()),
+        _ => None,
     }
 }
 
@@ -760,6 +785,7 @@ pub struct ModuleEntry {
     pub capacidades: Vec<String>,
     pub puede_llamar: Vec<String>,
     pub no_puede_llamar: Vec<String>,
+    pub descripcion: Option<String>,
 }
 
 /// Índice Merkle DAG de módulos en Capa 0 (`INDICE:`).
@@ -787,6 +813,17 @@ pub struct Seed {
     pub changes: Vec<SeedChange>,
     pub firma: Option<FirmaBlock>,
     pub changelog: String,
+    /// Resumen semántico opcional (v3.1 AI-friendly metadata). Fuera del payload firmado `SEED_V1`.
+    pub resumen: Option<String>,
+}
+
+/// Entrada semántica de un residuo multimedia en Capa 4 (`RESIDUO:`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResiduoItem {
+    pub tipo: Option<String>,
+    pub mime: Option<String>,
+    pub data_url: Option<String>,
+    pub caption: Option<String>,
 }
 
 /// Historial de seeds aplicados en la evolución del archivo (`HISTORIAL:`).
@@ -840,6 +877,8 @@ pub fn compute_indice_root(indice: &IndexBlock) -> String {
 }
 
 /// Construye el payload canónico determinista de un `Seed` para firma y verificación ML-DSA-44.
+/// Nota v3.1: `resumen` es metadato opcional de accesibilidad/IA y queda fuera de `SEED_V1`
+/// para preservar retrocompatibilidad con firmas ML-DSA-44 existentes.
 pub fn canonical_seed_payload(seed: &Seed) -> String {
     let mut lines = Vec::with_capacity(7 + seed.changes.len());
     lines.push("SEED_V1".to_string());
@@ -976,6 +1015,7 @@ pub struct ModuloItem {
     pub puede_llamar: Vec<String>,
     pub no_puede_llamar: Vec<String>,
     pub restringido: bool,
+    pub descripcion: Option<String>,
 }
 
 /// Item topológico de la Capa 1: `Nombre[Hello World]`
@@ -1135,6 +1175,10 @@ pub enum StatementKind {
     // ---- Koko v2.0 — UI / K-CSS (Fase A) ----
     /// `Ui:<Nombre>` con Rosa de los Vientos, Aire por guiones y layouts visuales.
     UiSection(Box<KokoUiSection>),
+
+    // ---- Koko v3.2 — Navegación Fractal (Fase 3.2.a) ----
+    /// `NODO: <Id> | Padre: ... | Posicion: [x, y, zoom] | ...`
+    Nodo(NavNode),
 }
 
 /// Un statement con su span.

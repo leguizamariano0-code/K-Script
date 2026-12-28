@@ -2,8 +2,12 @@ import React, { useState } from 'react';
 import { Send, Bot, User, Sparkles } from 'lucide-react';
 import type { KokoUiSection } from '../../kscript/uiAst';
 
+import { useAyniAccessibleMode } from './AyniAccessibilityContext';
+
 export interface AyniChatProps {
   section: KokoUiSection;
+  descripcion?: string;
+  accessibleMode?: boolean;
 }
 
 interface Message {
@@ -13,7 +17,13 @@ interface Message {
   time: string;
 }
 
-export const AyniChat: React.FC<AyniChatProps> = ({ section }) => {
+export const AyniChat: React.FC<AyniChatProps> = ({
+  section,
+  descripcion,
+  accessibleMode,
+}) => {
+  const isAccessible = useAyniAccessibleMode(accessibleMode);
+  const resolvedDescripcion = descripcion?.trim() || undefined;
   const [messages, setMessages] = useState<Message[]>([
     { id: 1, sender: 'ai', text: 'Saludos buscador. El oráculo biótico está sincronizado con la Frecuencia 528Hz.', time: '07:42' },
     { id: 2, sender: 'user', text: '¿Cuál es el estado del bioma y la ética en este nodo?', time: '07:43' },
@@ -47,7 +57,16 @@ export const AyniChat: React.FC<AyniChatProps> = ({ section }) => {
   return (
     <div
       data-testid="ayni-chat"
-      className="flex flex-col rounded-[var(--radius)] bg-white/70 backdrop-blur-[var(--blur)] border border-[var(--primary)]/40 shadow-xl overflow-hidden text-[var(--text)] w-full font-['Nunito',sans-serif] h-[500px]"
+      role="region"
+      aria-label={resolvedDescripcion}
+      className="flex flex-col gap-1.5 w-full"
+    >
+    <div
+      className={`flex flex-col rounded-[var(--radius)] backdrop-blur-[var(--blur)] shadow-xl overflow-hidden text-[var(--text)] w-full font-['Nunito',sans-serif] h-[500px] ${
+        isAccessible
+          ? 'bg-white border-2 border-[#1D1D1B] contrast-125'
+          : 'bg-white/70 border border-[var(--primary)]/40'
+      }`}
     >
       {/* Header */}
       <div className="px-6 py-4 bg-white/80 border-b border-[var(--primary)]/20 flex items-center justify-between">
@@ -114,6 +133,15 @@ export const AyniChat: React.FC<AyniChatProps> = ({ section }) => {
           <span>Enviar</span>
         </button>
       </form>
+    </div>
+      {isAccessible && resolvedDescripcion && (
+        <p
+          data-testid="ayni-component-descripcion"
+          className="px-2 text-xs text-[#4A4A48] font-medium"
+        >
+          {resolvedDescripcion}
+        </p>
+      )}
     </div>
   );
 };

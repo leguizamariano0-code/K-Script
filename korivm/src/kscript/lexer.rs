@@ -652,6 +652,7 @@ fn is_non_ui_top_keyword(ident: &str) -> bool {
             | "TRAYECTORIA"
             | "ARMONICOS"
             | "RESIDUO"
+            | "NODO"
             | "PESOS"
     )
 }

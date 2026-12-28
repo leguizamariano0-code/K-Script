@@ -1,8 +1,7 @@
-// Módulo `parserV2`: convierte tokens de K-Script / .koko v3.0 en un AST `Rima`.
+// Módulo `parserV2`: convierte tokens de K-Script / .koko v2.0 en un AST `Rima`.
 // Port directo de `korivm/src/kscript/parser.rs` a TypeScript estricto.
 //
-// Recursión descendente, sin llaves, alineado con `src/kscript/ast.ts`,
-// `src/kscript/uiAst.ts`, `src/kscript/uiTokens.ts` y `lexerV2.ts`.
+// Recursión descendente, sin llaves, alineado con `src/kscript/ast.ts` y `lexerV2.ts`.
 // Rellena `VerbRef.canonicalId` y `SubjectRef.canonicalId` consultando `dictionary.ts`.
 
 import { Lexer, LexError, SpannedToken, Token, tokenKindName } from './lexerV2';
@@ -11,11 +10,10 @@ import {
   createVerbRef,
   createSubjectRef,
   parseResiduoData,
-  stripFirmaFromKokoSource,
-  computeModuleHash,
   parseMemoryBudgetBytes,
   parseCpuPercent,
-  buildTelemetriaWhitelist,
+  computeModuleHash,
+  stripFirmaFromKokoSource,
   type Span,
   type Statement,
   type StatementKind,
@@ -32,17 +30,18 @@ import {
   type FirmaBlock,
   type CapaItem,
   type ModuloItem,
+  type ModuleCallExpr,
   type Manifiesto,
-  type IndexBlock,
   type ModuleEntry,
+  type IndexBlock,
+  type HistorialBlock,
   type Seed,
   type SeedChange,
-  type HistorialBlock,
   type TelemetriaBlock,
   type TelemetriaDestino,
   type DatoPermitido,
+  buildTelemetriaWhitelist,
   type RecursosBlock,
-  type ModuleCallExpr,
   type RelationalOp,
   type TopologyItem,
   type ReferenciaBlock,
@@ -57,13 +56,18 @@ import {
   type NamedParam,
 } from './ast';
 import {
+  createEmptyNavNode,
+  type NavContent,
+  type NavPosition,
+} from './navAst';
+import {
   airScaleFromDashes,
   createEmptyUiSection,
   ensureWindRoseSlotDeclared,
   setWindRoseSlot,
   windRoseSlotSymbol,
+  type AirScale,
   type KokoUiSection,
-  type ResponsiveMutation,
   type UiContent,
   type UiContentItem,
   type UiGlyphLayout,
@@ -213,6 +217,8 @@ export class ParserV2 {
           return this.parseHarmonics(start);
         case 'RESIDUO':
           return this.parseResidue(start);
+        case 'NODO':
+          return this.parseNodo(start);
         case 'PESOS':
           return this.parseWeights(start);
         case 'UI':
@@ -224,14 +230,12 @@ export class ParserV2 {
           break;
       }
     }
-
     if (
       this.peekWindRoseSlot() !== null ||
       (this.check('glyphMap') && this.peekWindRoseSlotAt(1) !== null)
     ) {
       return this.parseStandaloneWindRoseSection(start);
     }
-
     return this.parseKScript(start);
   }
 
@@ -249,6 +253,8 @@ export class ParserV2 {
     const key = this.expectIdentifier();
     this.expect('colon');
 
+    // Soportar FIRMA estructurada v2 (`Algoritmo["ML-DSA-44"] | Hash["..."] | Sello["..."]`)
+    // y mantener compatibilidad legacy (`FIRMA: ML-DSA-65-TEST`).
     const isStructured =
       this.peekToken().type === 'identifier' &&
       this.tokens[this.pos + 1]?.token.type === 'openBracket';
@@ -363,8 +369,6 @@ export class ParserV2 {
     return spanned<StatementKind>({ kind: 'Manifiesto', manifiesto }, start);
   }
 
-  // ---- INDICE / HISTORIAL / SEED ----
-
   private parseIndice(start: Span): Statement {
     this.expectKeyword('INDICE');
     this.expect('colon');
@@ -380,25 +384,26 @@ export class ParserV2 {
 
       this.expectKeyword('modulo');
       this.expect('openBracket');
-      const tokName = this.peekToken();
+      const nameTok = this.peekToken();
       let name: string;
-      if (tokName.type === 'string' || tokName.type === 'identifier') {
+      if (nameTok.type === 'string' || nameTok.type === 'identifier') {
         this.advance();
-        name = tokName.value.trim();
+        name = nameTok.value.trim();
       } else {
         throw this.errAtCurrent(
-          `se esperaba nombre de módulo en INDICE, se encontró ${tokenKindName(tokName)}`
+          `se esperaba nombre de módulo en INDICE, se encontró ${tokenKindName(nameTok)}`
         );
       }
       this.expect('closeBracket');
       this.expect('equals');
 
       const hash = this.parseIndiceHash();
-      let size_bytes = 0;
+      let sizeBytes = 0;
       const deps: string[] = [];
       let capacidades: string[] = [];
-      let puede_llamar: string[] = [];
-      let no_puede_llamar: string[] = [];
+      let puedeLlamar: string[] = [];
+      let noPuedeLlamar: string[] = [];
+      let descripcion: string | undefined;
 
       while (this.consumeOptional('bar')) {
         const metaKey = this.expectIdentifier().toLowerCase();
@@ -407,25 +412,24 @@ export class ParserV2 {
           case 'tamano':
           case 'tamaño':
           case 'bytes':
-            size_bytes = this.parseIndiceSize();
+            sizeBytes = this.parseIndiceSize();
             break;
           case 'deps':
           case 'dependencias':
           case 'dependencies': {
             this.consumeOptional('colon');
             this.expect('openBracket');
-            while (!this.check('closeBracket') && !this.checkEof()) {
+            while (!this.check('closeBracket')) {
               const depTok = this.peekToken();
-              let dep: string;
               if (depTok.type === 'string' || depTok.type === 'identifier') {
                 this.advance();
-                dep = depTok.value.trim();
+                const dep = depTok.value.trim();
+                if (dep) deps.push(dep);
               } else {
                 throw this.errAtCurrent(
                   `se esperaba dependencia en INDICE, se encontró ${tokenKindName(depTok)}`
                 );
               }
-              if (dep.length > 0) deps.push(dep);
               if (!this.consumeOptional('comma')) break;
             }
             this.expect('closeBracket');
@@ -440,15 +444,32 @@ export class ParserV2 {
           case 'puedellamar':
           case 'can_call':
             this.consumeOptional('colon');
-            puede_llamar = this.parseCapabilityList();
+            puedeLlamar = this.parseCapabilityList();
             break;
           case 'no_puede_llamar':
           case 'nopuedellamar':
           case 'cannot_call':
             this.consumeOptional('colon');
-            no_puede_llamar = this.parseCapabilityList();
+            noPuedeLlamar = this.parseCapabilityList();
             break;
-          default: {
+          case 'descripcion':
+          case 'descripción':
+          case 'description': {
+            this.consumeOptional('colon');
+            if (this.check('openBracket')) {
+              const val = this.parseSeedBracketValue().trim();
+              if (val) descripcion = val;
+            } else {
+              const tok = this.peekToken();
+              if (tok.type === 'string') {
+                this.advance();
+                const val = tok.value.trim();
+                if (val) descripcion = val;
+              }
+            }
+            break;
+          }
+          default:
             this.consumeOptional('colon');
             if (this.consumeOptional('openBracket')) {
               while (!this.check('closeBracket') && !this.checkEof()) {
@@ -464,7 +485,6 @@ export class ParserV2 {
               this.advance();
             }
             break;
-          }
         }
       }
 
@@ -472,11 +492,12 @@ export class ParserV2 {
       modules.push({
         name,
         hash,
-        size_bytes,
+        size_bytes: sizeBytes,
         deps,
         capacidades,
-        puede_llamar,
-        no_puede_llamar,
+        puede_llamar: puedeLlamar,
+        no_puede_llamar: noPuedeLlamar,
+        ...(descripcion !== undefined ? { descripcion } : {}),
       });
     }
 
@@ -486,13 +507,11 @@ export class ParserV2 {
   }
 
   private parseIndiceHash(): string {
-    const first = this.peekToken();
-    if (first.type === 'string') {
+    const tok = this.peekToken();
+    if (tok.type === 'string') {
       this.advance();
-      const trimmed = first.value.trim();
-      if (!trimmed) {
-        throw this.errAtCurrent('hash vacío en INDICE');
-      }
+      const trimmed = tok.value.trim();
+      if (!trimmed) throw this.errAtCurrent('hash vacío en INDICE');
       return trimmed;
     }
 
@@ -503,29 +522,27 @@ export class ParserV2 {
       !this.check('newline') &&
       !this.checkEof()
     ) {
-      const t = this.peekToken();
-      if (t.type === 'identifier') {
-        parts += t.value;
+      const cur = this.peekToken();
+      if (cur.type === 'identifier') {
+        parts += cur.value;
         this.advance();
-      } else if (t.type === 'integer') {
+      } else if (cur.type === 'integer') {
         const spanLen = this.currentSpan().len;
         const s =
-          t.value >= 0 && spanLen > 0
-            ? String(t.value).padStart(spanLen, '0')
-            : String(t.value);
+          cur.value >= 0 && spanLen > 0
+            ? String(cur.value).padStart(spanLen, '0')
+            : String(cur.value);
         parts += s;
         this.advance();
-      } else if (t.type === 'colon') {
+      } else if (cur.type === 'colon') {
         parts += ':';
         this.advance();
       } else {
-        throw this.errAtCurrent(`token inválido '${tokenKindName(t)}' en hash de INDICE`);
+        throw this.errAtCurrent(`token inválido '${tokenKindName(cur)}' en hash de INDICE`);
       }
     }
     const trimmed = parts.trim();
-    if (!trimmed) {
-      throw this.errAtCurrent('se esperaba hash en INDICE');
-    }
+    if (!trimmed) throw this.errAtCurrent('se esperaba hash en INDICE');
     return trimmed;
   }
 
@@ -537,42 +554,39 @@ export class ParserV2 {
     }
 
     let raw: string;
-    const t = this.peekToken();
-    if (t.type === 'string' || t.type === 'identifier') {
+    const cur = this.peekToken();
+    if (cur.type === 'string' || cur.type === 'identifier') {
       this.advance();
-      raw = t.value;
-    } else if (t.type === 'integer') {
+      raw = cur.value;
+    } else if (cur.type === 'integer') {
       this.advance();
       const unit = this.peekIdentifier();
       if (unit !== null) {
         this.advance();
-        raw = `${t.value}${unit}`;
+        raw = `${cur.value}${unit}`;
       } else {
-        raw = `${t.value}B`;
+        raw = `${cur.value}B`;
       }
-    } else if (t.type === 'number') {
+    } else if (cur.type === 'number') {
       this.advance();
       const unit = this.peekIdentifier();
       if (unit !== null) {
         this.advance();
-        raw = `${t.value}${unit}`;
+        raw = `${cur.value}${unit}`;
       } else {
         throw this.errAtCurrent('size numérico requiere unidad en INDICE');
       }
     } else {
-      throw this.errAtCurrent(`se esperaba tamaño en INDICE, se encontró ${tokenKindName(t)}`);
+      throw this.errAtCurrent(`se esperaba tamaño en INDICE, se encontró ${tokenKindName(cur)}`);
     }
 
     if (hasBracket) {
       this.expect('closeBracket');
     }
 
-    const bytes = parseMemoryBudgetBytes(raw);
-    if (bytes !== null) return bytes;
-    const plain = Number.parseInt(raw.trim(), 10);
-    if (!Number.isNaN(plain) && /^\d+$/.test(raw.trim())) {
-      return plain;
-    }
+    const parsed = parseMemoryBudgetBytes(raw);
+    if (parsed !== null) return parsed;
+    if (/^\d+$/.test(raw.trim())) return Number(raw.trim());
     throw this.errAtCurrent(`tamaño inválido en INDICE: '${raw}'`);
   }
 
@@ -582,15 +596,15 @@ export class ParserV2 {
 
     const seeds: string[] = [];
     const seedEntries: Seed[] = [];
-    const peekId = this.peekIdentifier()?.toLowerCase();
-    const nextType = this.tokens[this.pos + 1]?.token.type;
-
+    const nextIdent = this.peekIdentifier()?.toLowerCase();
     const isLabeledBracket =
-      (peekId === 'seeds' || peekId === 'seed') && nextType === 'openBracket';
-    const isInlineSeed = peekId === 'seed' && nextType === 'colon';
+      (nextIdent === 'seeds' || nextIdent === 'seed') &&
+      this.tokens[this.pos + 1]?.token.type === 'openBracket';
+    const isInlineSeed =
+      nextIdent === 'seed' && this.tokens[this.pos + 1]?.token.type === 'colon';
 
     if (this.consumeOptional('openBracket')) {
-      while (!this.check('closeBracket') && !this.checkEof()) {
+      while (!this.check('closeBracket')) {
         seeds.push(this.expectSeedLabel());
         if (!this.consumeOptional('comma')) break;
       }
@@ -599,7 +613,7 @@ export class ParserV2 {
       while (true) {
         this.expectIdentifier();
         this.expect('openBracket');
-        while (!this.check('closeBracket') && !this.checkEof()) {
+        while (!this.check('closeBracket')) {
           seeds.push(this.expectSeedLabel());
           if (!this.consumeOptional('comma')) break;
         }
@@ -638,7 +652,8 @@ export class ParserV2 {
       seedEntries.push(seed);
     }
 
-    const historial: HistorialBlock = { seeds, seedEntries };
+    const historial: HistorialBlock =
+      seedEntries.length > 0 ? { seeds, seedEntries } : { seeds };
     return spanned<StatementKind>({ kind: 'Historial', historial }, start);
   }
 
@@ -655,10 +670,10 @@ export class ParserV2 {
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && tok.value.toLowerCase() === 'seed') {
+      if (tok.type === 'identifier' && tok.value.toUpperCase() === 'SEED') {
         return this.tokens[idx + 1]?.token.type === 'colon';
       }
       return false;
@@ -666,7 +681,7 @@ export class ParserV2 {
     return false;
   }
 
-  private static isSeedFieldKeyword(ident: string, allowFirma: boolean): boolean {
+  private isSeedFieldKeyword(ident: string, allowFirma: boolean): boolean {
     switch (ident.toLowerCase()) {
       case 'id':
       case 'nombre':
@@ -683,6 +698,8 @@ export class ParserV2 {
       case 'descripción':
       case 'description':
       case 'mensaje':
+      case 'resumen':
+      case 'summary':
       case 'cambio':
       case 'change':
         return true;
@@ -698,19 +715,19 @@ export class ParserV2 {
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && ParserV2.isSeedFieldKeyword(tok.value, allowFirma)) {
-        const nextType = this.tokens[idx + 1]?.token.type;
-        return nextType === 'openBracket' || nextType === 'colon';
+      if (tok.type === 'identifier' && this.isSeedFieldKeyword(tok.value, allowFirma)) {
+        const next = this.tokens[idx + 1]?.token.type;
+        return next === 'openBracket' || next === 'colon';
       }
       return false;
     }
     return false;
   }
 
-  private static isSeedChangeFieldKeyword(ident: string): boolean {
+  private isSeedChangeFieldKeyword(ident: string): boolean {
     switch (ident.toLowerCase()) {
       case 'modulo':
       case 'module':
@@ -739,10 +756,10 @@ export class ParserV2 {
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && ParserV2.isSeedChangeFieldKeyword(tok.value)) {
+      if (tok.type === 'identifier' && this.isSeedChangeFieldKeyword(tok.value)) {
         return this.tokens[idx + 1]?.token.type === 'openBracket';
       }
       return false;
@@ -750,7 +767,7 @@ export class ParserV2 {
     return false;
   }
 
-  private static isSeedFirmaFieldKeyword(ident: string): boolean {
+  private isSeedFirmaFieldKeyword(ident: string): boolean {
     switch (ident.toLowerCase()) {
       case 'algoritmo':
       case 'algorithm':
@@ -778,10 +795,10 @@ export class ParserV2 {
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && ParserV2.isSeedFirmaFieldKeyword(tok.value)) {
+      if (tok.type === 'identifier' && this.isSeedFirmaFieldKeyword(tok.value)) {
         return this.tokens[idx + 1]?.token.type === 'openBracket';
       }
       return false;
@@ -800,35 +817,35 @@ export class ParserV2 {
 
     let parts = '';
     while (!this.check('closeBracket') && !this.checkEof()) {
-      const t = this.peekToken();
-      if (t.type === 'identifier' || t.type === 'string') {
-        parts += t.value;
+      const cur = this.peekToken();
+      if (cur.type === 'identifier' || cur.type === 'string') {
+        parts += cur.value;
         this.advance();
-      } else if (t.type === 'integer') {
+      } else if (cur.type === 'integer') {
         const spanLen = this.currentSpan().len;
-        const s =
-          t.value >= 0 && spanLen > 0
-            ? String(t.value).padStart(spanLen, '0')
-            : String(t.value);
-        parts += s;
+        const raw =
+          cur.value >= 0 && spanLen > 0
+            ? String(cur.value).padStart(spanLen, '0')
+            : String(cur.value);
+        parts += raw;
         this.advance();
-      } else if (t.type === 'number') {
-        parts += String(t.value);
+      } else if (cur.type === 'number') {
+        parts += String(cur.value);
         this.advance();
-      } else if (t.type === 'colon') {
+      } else if (cur.type === 'colon') {
         parts += ':';
         this.advance();
-      } else if (t.type === 'minus') {
+      } else if (cur.type === 'minus') {
         parts += '-';
         this.advance();
-      } else if (t.type === 'dot') {
+      } else if (cur.type === 'dot') {
         parts += '.';
         this.advance();
-      } else if (t.type === 'slash') {
+      } else if (cur.type === 'slash') {
         parts += '/';
         this.advance();
       } else {
-        throw this.errAtCurrent(`token inválido '${tokenKindName(t)}' en campo de SEED`);
+        throw this.errAtCurrent(`token inválido '${tokenKindName(cur)}' en campo de SEED`);
       }
     }
     this.expect('closeBracket');
@@ -840,11 +857,17 @@ export class ParserV2 {
     const hasOuterBracket = !hasColon && this.consumeOptional('openBracket');
     this.skipNewlines();
 
-    const change: SeedChange = { module: '', hash_old: '', hash_new: '', patch: '' };
+    const change: SeedChange = {
+      module: '',
+      hash_old: '',
+      hash_new: '',
+      patch: '',
+    };
+
     while (true) {
-      const key = this.expectIdentifier();
+      const key = this.expectIdentifier().toLowerCase();
       const val = this.parseSeedBracketValue();
-      switch (key.toLowerCase()) {
+      switch (key) {
         case 'modulo':
         case 'module':
         case 'nombre':
@@ -898,31 +921,31 @@ export class ParserV2 {
 
     const firma: FirmaBlock = { algoritmo: '' };
     while (true) {
-      const fieldKey = this.expectIdentifier();
-      const valStr = this.parseSeedBracketValue();
-      switch (fieldKey.toLowerCase()) {
+      const key = this.expectIdentifier().toLowerCase();
+      const val = this.parseSeedBracketValue();
+      switch (key) {
         case 'algoritmo':
         case 'algorithm':
         case 'alg':
-          firma.algoritmo = valStr;
+          firma.algoritmo = val;
           break;
         case 'hash':
         case 'digest':
         case 'blake3':
-          firma.hash = valStr;
+          firma.hash = val;
           break;
         case 'sello':
         case 'firma':
         case 'signature':
         case 'sig':
-          firma.sello = valStr;
+          firma.sello = val;
           break;
         case 'publickey':
         case 'public_key':
         case 'clavepublica':
         case 'clave_publica':
         case 'pk':
-          firma.publicKey = valStr;
+          firma.publicKey = val;
           break;
         default:
           break;
@@ -957,8 +980,8 @@ export class ParserV2 {
     };
 
     while (this.hasSeedFieldAhead(seed.firma === undefined)) {
-      const key = this.expectIdentifier();
-      switch (key.toLowerCase()) {
+      const key = this.expectIdentifier().toLowerCase();
+      switch (key) {
         case 'id':
         case 'nombre':
         case 'name':
@@ -984,6 +1007,12 @@ export class ParserV2 {
         case 'mensaje':
           seed.changelog = this.parseSeedBracketValue();
           break;
+        case 'resumen':
+        case 'summary': {
+          const val = this.parseSeedBracketValue().trim();
+          if (val) seed.resumen = val;
+          break;
+        }
         case 'cambio':
         case 'change':
           seed.changes.push(this.parseSeedChange());
@@ -992,10 +1021,12 @@ export class ParserV2 {
           seed.firma = this.parseSeedFirma();
           break;
         default:
-          break;
+          return seed;
       }
 
-      if (this.check('semicolon')) break;
+      if (this.check('semicolon')) {
+        break;
+      }
       if (this.consumeOptional('bar')) {
         this.skipNewlines();
         continue;
@@ -1011,21 +1042,19 @@ export class ParserV2 {
   }
 
   private expectSeedLabel(): string {
-    const t = this.peekToken();
-    if (t.type === 'string' || t.type === 'identifier') {
+    const cur = this.peekToken();
+    if (cur.type === 'string' || cur.type === 'identifier') {
       this.advance();
-      return t.value.trim();
+      return cur.value.trim();
     }
-    if (t.type === 'integer') {
+    if (cur.type === 'integer') {
       this.advance();
-      return String(t.value);
+      return String(cur.value);
     }
-    throw this.errAtCurrent(`se esperaba seed en HISTORIAL, se encontró ${tokenKindName(t)}`);
+    throw this.errAtCurrent(`se esperaba seed en HISTORIAL, se encontró ${tokenKindName(cur)}`);
   }
 
-  // ---- TELEMETRIA ----
-
-  private static isTelemetriaFieldKeyword(ident: string): boolean {
+  private isTelemetriaFieldKeyword(ident: string): boolean {
     switch (ident.toLowerCase()) {
       case 'proposito':
       case 'propósito':
@@ -1058,19 +1087,19 @@ export class ParserV2 {
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && ParserV2.isTelemetriaFieldKeyword(tok.value)) {
-        const nextType = this.tokens[idx + 1]?.token.type;
-        return nextType === 'openBracket' || nextType === 'colon';
+      if (tok.type === 'identifier' && this.isTelemetriaFieldKeyword(tok.value)) {
+        const next = this.tokens[idx + 1]?.token.type;
+        return next === 'openBracket' || next === 'colon';
       }
       return false;
     }
     return false;
   }
 
-  private static isTelemetriaDestinoField(ident: string): boolean {
+  private isTelemetriaDestinoField(ident: string): boolean {
     switch (ident.toLowerCase()) {
       case 'url':
       case 'endpoint':
@@ -1091,10 +1120,10 @@ export class ParserV2 {
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && ParserV2.isTelemetriaDestinoField(tok.value)) {
+      if (tok.type === 'identifier' && this.isTelemetriaDestinoField(tok.value)) {
         return this.tokens[idx + 1]?.token.type === 'openBracket';
       }
       return false;
@@ -1102,7 +1131,7 @@ export class ParserV2 {
     return false;
   }
 
-  private static isTelemetriaDatoField(ident: string): boolean {
+  private isTelemetriaDatoField(ident: string): boolean {
     switch (ident.toLowerCase()) {
       case 'nombre':
       case 'name':
@@ -1122,10 +1151,10 @@ export class ParserV2 {
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && ParserV2.isTelemetriaDatoField(tok.value)) {
+      if (tok.type === 'identifier' && this.isTelemetriaDatoField(tok.value)) {
         return this.tokens[idx + 1]?.token.type === 'openBracket';
       }
       return false;
@@ -1142,25 +1171,25 @@ export class ParserV2 {
       if (this.check('openBracket')) {
         return this.parseSeedBracketValue();
       }
-      const t = this.peekToken();
-      if (t.type === 'string' || t.type === 'identifier') {
+      const cur = this.peekToken();
+      if (cur.type === 'string' || cur.type === 'identifier') {
         this.advance();
-        return t.value.trim();
+        return cur.value.trim();
       }
-      if (t.type === 'hertz') {
+      if (cur.type === 'hertz') {
         this.advance();
-        return `${t.value}Hz`;
+        return `${cur.value}Hz`;
       }
-      if (t.type === 'integer') {
+      if (cur.type === 'integer') {
         this.advance();
         const unit = this.peekIdentifier();
         if (unit !== null) {
           this.advance();
-          return `${t.value}${unit}`;
+          return `${cur.value}${unit}`;
         }
-        return String(t.value);
+        return String(cur.value);
       }
-      throw this.errAtCurrent(`valor inválido '${tokenKindName(t)}' en campo de TELEMETRIA`);
+      throw this.errAtCurrent(`valor inválido '${tokenKindName(cur)}' en campo de TELEMETRIA`);
     }
     throw this.errAtCurrent("se esperaba '[' o ':' en campo de TELEMETRIA");
   }
@@ -1186,9 +1215,9 @@ export class ParserV2 {
   private parseTelemetriaSingleDestino(): TelemetriaDestino {
     const dest: TelemetriaDestino = { url: '', protocolo: '' };
     while (true) {
-      const key = this.expectIdentifier();
+      const key = this.expectIdentifier().toLowerCase();
       const val = this.parseSeedBracketValue();
-      switch (key.toLowerCase()) {
+      switch (key) {
         case 'url':
         case 'endpoint':
         case 'destino':
@@ -1224,9 +1253,9 @@ export class ParserV2 {
   private parseTelemetriaSingleDato(): DatoPermitido {
     const dato: DatoPermitido = { nombre: '', tipo: '' };
     while (true) {
-      const key = this.expectIdentifier();
+      const key = this.expectIdentifier().toLowerCase();
       const val = this.parseSeedBracketValue();
-      switch (key.toLowerCase()) {
+      switch (key) {
         case 'nombre':
         case 'name':
         case 'dato':
@@ -1260,15 +1289,16 @@ export class ParserV2 {
 
   private hasSubblockKeyword(offset: number, keyword: string): boolean {
     let idx = offset;
+    const upper = keyword.toUpperCase();
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
       if (tok.type === 'newline' || tok.type === 'comment') {
-        idx++;
+        idx += 1;
         continue;
       }
-      if (tok.type === 'identifier' && tok.value.toLowerCase() === keyword.toLowerCase()) {
-        const nextType = this.tokens[idx + 1]?.token.type;
-        return nextType === 'colon' || nextType === 'openBracket';
+      if (tok.type === 'identifier' && tok.value.toUpperCase() === upper) {
+        const next = this.tokens[idx + 1]?.token.type;
+        return next === 'colon' || next === 'openBracket';
       }
       return false;
     }
@@ -1314,11 +1344,9 @@ export class ParserV2 {
           break;
         case 'datos_prohibidos':
         case 'datosprohibidos':
-        case 'prohibidos': {
-          const list = this.parseTelemetriaStringList();
-          block.datos_prohibidos.push(...list);
+        case 'prohibidos':
+          block.datos_prohibidos.push(...this.parseTelemetriaStringList());
           break;
-        }
         case 'destinos':
         case 'destino': {
           const hasColon = this.consumeOptional('colon');
@@ -1442,8 +1470,6 @@ export class ParserV2 {
     return spanned<StatementKind>({ kind: 'Telemetria', telemetria: block }, start);
   }
 
-  // ---- RECURSOS ----
-
   private parseRecursos(start: Span): Statement {
     this.expectKeyword('RECURSOS');
     this.expect('colon');
@@ -1453,6 +1479,7 @@ export class ParserV2 {
       const key = this.expectIdentifier();
       this.expect('openBracket');
       const param = this.parseParam();
+
       let rawVal: string;
       if (param.kind === 'String' || param.kind === 'Identifier') {
         rawVal = param.value;
@@ -1495,7 +1522,9 @@ export class ParserV2 {
         case 'cpumax':
         case 'cpu':
           if (parseCpuPercent(valStr) === null) {
-            throw this.errAtCurrent(`porcentaje de CPU inválido en RECURSOS (${key}): '${valStr}'`);
+            throw this.errAtCurrent(
+              `porcentaje de CPU inválido en RECURSOS (${key}): '${valStr}'`
+            );
           }
           recursos.cpuMax = valStr;
           break;
@@ -1508,8 +1537,6 @@ export class ParserV2 {
     this.consumeOptional('semicolon');
     return spanned<StatementKind>({ kind: 'Recursos', recursos }, start);
   }
-
-  // ---- COMPOSICION & MODULOS & CAPACIDADES ----
 
   private parseComposicion(start: Span): Statement {
     this.expectKeyword('COMPOSICION');
@@ -1586,51 +1613,49 @@ export class ParserV2 {
     return spanned<StatementKind>({ kind: 'Composicion', capas }, start);
   }
 
-  private static isModuloFieldKeyword(key: string): boolean {
-    switch (key.toLowerCase()) {
-      case 'nombre':
-      case 'name':
-      case 'tipo':
-      case 'type':
-      case 'lazy':
-      case 'sandbox':
-      case 'z':
-      case 'zindex':
-      case 'depth':
-      case 'modo':
-      case 'blend':
-      case 'blendmode':
-      case 'recurso':
-      case 'resource':
-      case 'src':
-      case 'imagen':
-      case 'audio':
-      case 'modelo':
-      case 'capacidades':
-      case 'capabilities':
-      case 'puede_llamar':
-      case 'puedellamar':
-      case 'can_call':
-      case 'no_puede_llamar':
-      case 'nopuedellamar':
-      case 'cannot_call':
-        return true;
-      default:
-        return false;
-    }
-  }
+  private static readonly MODULO_FIELD_KEYWORDS = new Set([
+    'nombre',
+    'name',
+    'tipo',
+    'type',
+    'lazy',
+    'sandbox',
+    'z',
+    'zindex',
+    'depth',
+    'modo',
+    'blend',
+    'blendmode',
+    'recurso',
+    'resource',
+    'src',
+    'imagen',
+    'audio',
+    'modelo',
+    'capacidades',
+    'capabilities',
+    'puede_llamar',
+    'puedellamar',
+    'can_call',
+    'no_puede_llamar',
+    'nopuedellamar',
+    'cannot_call',
+    'descripcion',
+    'descripción',
+    'description',
+  ]);
 
   private hasModuloFieldAhead(): boolean {
     let idx = this.pos;
     while (idx < this.tokens.length) {
       const tok = this.tokens[idx].token;
-      if (tok.type === 'newline' || tok.type === 'comment') {
+      if (tok.type === 'newline') {
         idx++;
         continue;
       }
-      if (tok.type === 'identifier' && ParserV2.isModuloFieldKeyword(tok.value)) {
-        const nextType = this.tokens[idx + 1]?.token.type;
-        return nextType === 'openBracket' || nextType === 'colon';
+      if (tok.type === 'identifier' && ParserV2.MODULO_FIELD_KEYWORDS.has(tok.value.toLowerCase())) {
+        const next = this.tokens[idx + 1]?.token;
+        return next?.type === 'openBracket' || next?.type === 'colon';
       }
       return false;
     }
@@ -1638,13 +1663,11 @@ export class ParserV2 {
   }
 
   private parseCapabilityTokenStr(): string {
-    const first = this.peekToken();
-    if (first.type === 'string') {
+    const tok = this.peekToken();
+    if (tok.type === 'string') {
       this.advance();
-      const trimmed = first.value.trim();
-      if (!trimmed) {
-        throw this.errAtCurrent('entrada vacía en lista de capacidades');
-      }
+      const trimmed = tok.value.trim();
+      if (!trimmed) throw this.errAtCurrent('entrada vacía en lista de capacidades');
       return trimmed;
     }
 
@@ -1658,32 +1681,31 @@ export class ParserV2 {
       !this.check('newline') &&
       !this.checkEof()
     ) {
-      const t = this.peekToken();
-      if (t.type === 'identifier') {
-        buf += t.value;
+      const cur = this.peekToken();
+      if (cur.type === 'identifier') {
+        buf += cur.value;
         this.advance();
-      } else if (t.type === 'integer' || t.type === 'number') {
-        buf += String(t.value);
+      } else if (cur.type === 'integer') {
+        buf += String(cur.value);
         this.advance();
-      } else if (t.type === 'colon') {
+      } else if (cur.type === 'colon') {
         buf += ':';
         this.advance();
-      } else if (t.type === 'dot') {
+      } else if (cur.type === 'dot') {
         buf += '.';
         this.advance();
-      } else if (t.type === 'minus') {
+      } else if (cur.type === 'minus') {
         buf += '-';
         this.advance();
-      } else if (t.type === 'slash') {
+      } else if (cur.type === 'slash') {
         buf += '/';
         this.advance();
       } else {
         throw this.errAtCurrent(
-          `token inesperado ${tokenKindName(t)} en capacidad o llamada`
+          `token inesperado ${tokenKindName(cur)} en capacidad o llamada`
         );
       }
     }
-
     const trimmed = buf.trim();
     if (!trimmed) {
       throw this.errAtCurrent('se esperaba capacidad o llamada');
@@ -1694,7 +1716,7 @@ export class ParserV2 {
   private parseCapabilityList(): string[] {
     this.expect('openBracket');
     const items: string[] = [];
-    while (!this.check('closeBracket') && !this.checkEof()) {
+    while (!this.check('closeBracket')) {
       items.push(this.parseCapabilityTokenStr());
       if (!this.consumeOptional('comma')) break;
     }
@@ -1711,19 +1733,22 @@ export class ParserV2 {
     let recurso = '';
     let modo: string | undefined;
     let capacidades: string[] = [];
-    let puede_llamar: string[] = [];
-    let no_puede_llamar: string[] = [];
+    let puedeLlamar: string[] = [];
+    let noPuedeLlamar: string[] = [];
+    let descripcion: string | undefined;
 
-    const first = this.peekToken();
-    const nextType = this.tokens[this.pos + 1]?.token.type;
+    const firstTok = this.peekToken();
+    const nextTok = this.tokens[this.pos + 1]?.token;
     const isBareName =
-      (first.type === 'identifier' || first.type === 'string') &&
-      nextType !== 'openBracket' &&
-      nextType !== 'colon';
+      (firstTok.type === 'identifier' || firstTok.type === 'string') &&
+      nextTok?.type !== 'openBracket' &&
+      nextTok?.type !== 'colon';
 
     if (isBareName) {
-      nombre = first.value.trim();
-      this.advance();
+      if (firstTok.type === 'identifier' || firstTok.type === 'string') {
+        nombre = firstTok.value.trim();
+        this.advance();
+      }
       this.consumeOptional('bar');
       if (this.hasModuloFieldAhead()) {
         this.skipNewlines();
@@ -1736,12 +1761,12 @@ export class ParserV2 {
           z,
           recurso,
           ...(modo !== undefined ? { modo } : {}),
-          activo: !lazy,
           hash: computeModuleHash(recurso),
           capacidades,
-          puede_llamar,
-          no_puede_llamar,
+          puede_llamar: puedeLlamar,
+          no_puede_llamar: noPuedeLlamar,
           restringido: false,
+          ...(descripcion !== undefined ? { descripcion } : {}),
         };
       }
     }
@@ -1764,14 +1789,10 @@ export class ParserV2 {
         const list = this.parseCapabilityList();
         if (keyLower === 'capacidades' || keyLower === 'capabilities') {
           capacidades = list;
-        } else if (
-          keyLower === 'puede_llamar' ||
-          keyLower === 'puedellamar' ||
-          keyLower === 'can_call'
-        ) {
-          puede_llamar = list;
+        } else if (keyLower === 'puede_llamar' || keyLower === 'puedellamar' || keyLower === 'can_call') {
+          puedeLlamar = list;
         } else {
-          no_puede_llamar = list;
+          noPuedeLlamar = list;
         }
       } else {
         this.expect('openBracket');
@@ -1830,6 +1851,13 @@ export class ParserV2 {
           case 'modelo':
             recurso = valStr;
             break;
+          case 'descripcion':
+          case 'descripción':
+          case 'description': {
+            const trimmed = valStr.trim();
+            if (trimmed) descripcion = trimmed;
+            break;
+          }
           default:
             break;
         }
@@ -1847,7 +1875,7 @@ export class ParserV2 {
     }
 
     const restringido =
-      capacidades.length > 0 || puede_llamar.length > 0 || no_puede_llamar.length > 0;
+      capacidades.length > 0 || puedeLlamar.length > 0 || noPuedeLlamar.length > 0;
     return {
       nombre,
       tipo,
@@ -1856,12 +1884,12 @@ export class ParserV2 {
       z,
       recurso,
       ...(modo !== undefined ? { modo } : {}),
-      activo: !lazy,
       hash: computeModuleHash(recurso),
       capacidades,
-      puede_llamar,
-      no_puede_llamar,
+      puede_llamar: puedeLlamar,
+      no_puede_llamar: noPuedeLlamar,
       restringido,
+      ...(descripcion !== undefined ? { descripcion } : {}),
     };
   }
 
@@ -1899,7 +1927,7 @@ export class ParserV2 {
     this.expectKeyword('LLAMAR');
     this.expect('colon');
 
-    let moduleName = '';
+    let module = '';
     let action = '';
     let requiredCapability: string | undefined;
 
@@ -1911,13 +1939,8 @@ export class ParserV2 {
         const val = this.parseCapabilityTokenStr();
         this.expect('closeBracket');
         if (key === 'modulo' || key === 'module' || key === 'origen') {
-          moduleName = val;
-        } else if (
-          key === 'accion' ||
-          key === 'acción' ||
-          key === 'action' ||
-          key === 'destino'
-        ) {
+          module = val;
+        } else if (key === 'accion' || key === 'acción' || key === 'action' || key === 'destino') {
           action = val;
         } else if (key === 'capacidad' || key === 'capability') {
           requiredCapability = val;
@@ -1927,8 +1950,8 @@ export class ParserV2 {
     } else {
       const modTok = this.peekToken();
       if (modTok.type === 'string' || modTok.type === 'identifier') {
+        module = modTok.value.trim();
         this.advance();
-        moduleName = modTok.value.trim();
       } else {
         throw this.errAtCurrent(
           `se esperaba módulo en LLAMAR, se encontró ${tokenKindName(modTok)}`
@@ -1939,9 +1962,8 @@ export class ParserV2 {
       if (this.consumeOptional('bar')) {
         const capOrKey = this.parseCapabilityTokenStr();
         if (this.consumeOptional('openBracket')) {
-          const cap = this.parseCapabilityTokenStr();
+          requiredCapability = this.parseCapabilityTokenStr();
           this.expect('closeBracket');
-          requiredCapability = cap;
         } else {
           requiredCapability = capOrKey;
         }
@@ -1950,7 +1972,7 @@ export class ParserV2 {
 
     this.consumeOptional('semicolon');
     const call: ModuleCallExpr = {
-      module: moduleName,
+      module,
       action,
       ...(requiredCapability !== undefined ? { requiredCapability } : {}),
     };
@@ -2385,6 +2407,8 @@ export class ParserV2 {
   }
 
   // ---- Pesos ----
+  // Nota de paridad con korivm/src/kscript/parser.rs: el parser construye WeightsBlock
+  // sin validar que sumen 1.0; esa verificación ocurre en el evaluador (validateWeightsSum).
 
   private parseWeights(start: Span): Statement {
     this.expectKeyword('PESOS');
@@ -2680,7 +2704,7 @@ export class ParserV2 {
     return { name, children: [], isLeaf: true };
   }
 
-  // ---- UI / K-CSS / Ayni (Rosa de los Vientos + Aire + Ui:) ----
+  // ---- UI / K-CSS (Fase A: Rosa de los Vientos + Aire + Ui:) ----
 
   private static tokenToWindRoseSlot(tok: Token): WindRoseSlot | null {
     switch (tok.type) {
@@ -2769,21 +2793,19 @@ export class ParserV2 {
         throw this.errAtCurrent("corchete de cabecera UI sin cierre ']'");
       }
       const t = this.peekToken();
-      let part: string;
       if (t.type === 'airDash') {
-        part = '-'.repeat(t.count);
+        parts.push('-'.repeat(t.count));
       } else if (t.type === 'minus') {
-        part = '-';
+        parts.push('-');
       } else if (t.type === 'windowSquare') {
-        part = '▢';
+        parts.push('▢');
       } else if (t.type === 'identifier' || t.type === 'string') {
-        part = t.value;
+        parts.push(t.value);
       } else if (t.type === 'integer' || t.type === 'number') {
-        part = String(t.value);
+        parts.push(String(t.value));
       } else {
-        part = tokenKindName(t).replace(/^'|'$/g, '');
+        parts.push(tokenKindName(t).replace(/^'|'$/g, ''));
       }
-      parts.push(part);
       this.advance();
     }
     this.expect('closeBracket');
@@ -2867,22 +2889,19 @@ export class ParserV2 {
       this.expect('gt');
       const targetSlot = this.peekWindRoseSlot();
       if (!targetSlot) {
-        throw this.errAtCurrent(
-          "se esperaba slot destino de Rosa de los Vientos tras '>'"
-        );
+        throw this.errAtCurrent("se esperaba slot destino de Rosa de los Vientos tras '>'");
       }
       this.advance();
       const modifiers = this.parseUiModifiers();
       ParserV2.applyModifiersToSection(section, modifiers, true);
       ensureWindRoseSlotDeclared(section.windRose, slot);
       ensureWindRoseSlotDeclared(section.windRose, targetSlot);
-      const mut: ResponsiveMutation = {
+      section.responsive.push({
         sourceSlot: slot,
         condition: condWords.join(' '),
         targetSlot,
         modifiers,
-      };
-      section.responsive.push(mut);
+      });
       this.consumeOptional('semicolon');
     } else {
       ensureWindRoseSlotDeclared(section.windRose, slot);
@@ -2901,13 +2920,13 @@ export class ParserV2 {
   private parseUiContentUntil(stopAtCloseBracket: boolean): UiContent {
     const items: UiContentItem[] = [];
     const modifiers: UiModifier[] = [];
-    const pendingWords: string[] = [];
+    let pendingWords: string[] = [];
     const rawParts: string[] = [];
 
     const flushWords = () => {
       if (pendingWords.length > 0) {
         items.push({ kind: 'Text', text: pendingWords.join(' ') });
-        pendingWords.length = 0;
+        pendingWords = [];
       }
     };
 
@@ -2920,7 +2939,7 @@ export class ParserV2 {
       }
 
       const slot = this.peekWindRoseSlot();
-      if (slot !== null) {
+      if (slot) {
         flushWords();
         this.advance();
         items.push({ kind: 'SlotRef', slot });
@@ -2959,7 +2978,7 @@ export class ParserV2 {
       } else if (t.type === 'openParen') {
         const options = this.parseUiParenOptions();
         const label = pendingWords.join(' ');
-        pendingWords.length = 0;
+        pendingWords = [];
         rawParts.push(`${label}(${options.join(', ')})`);
         items.push({ kind: 'Widget', label, options, modifiers: [] });
       } else if (t.type === 'openBracket') {
@@ -2999,7 +3018,7 @@ export class ParserV2 {
   private parseUiParenOptions(): string[] {
     this.expect('openParen');
     const options: string[] = [];
-    const current: string[] = [];
+    let current: string[] = [];
     while (!this.check('closeParen')) {
       if (this.check('newline') || this.checkEof()) {
         throw this.errAtCurrent("paréntesis '(' sin cierre ')' en item UI");
@@ -3007,7 +3026,7 @@ export class ParserV2 {
       if (this.consumeOptional('comma')) {
         if (current.length > 0) {
           options.push(current.join(' '));
-          current.length = 0;
+          current = [];
         }
         continue;
       }
@@ -3058,7 +3077,7 @@ export class ParserV2 {
     const modifiers: UiModifier[] = [];
 
     while (true) {
-      const labelWords: string[] = [];
+      let labelWords: string[] = [];
       let options: string[] = [];
       let hasParen = false;
       let itemMods: UiModifier[] = [];
@@ -3090,10 +3109,10 @@ export class ParserV2 {
               options,
               modifiers: itemMods,
             });
-            labelWords.length = 0;
+            labelWords = [];
             options = [];
-            hasParen = false;
             itemMods = [];
+            hasParen = false;
           }
           this.advance();
           items.push({
@@ -3153,50 +3172,46 @@ export class ParserV2 {
     let numericValue: number | undefined;
 
     if (this.consumeOptional('colon')) {
-      const valTok = this.peekToken();
-      if (valTok.type === 'integer') {
+      const vt = this.peekToken();
+      if (vt.type === 'integer') {
         this.advance();
-        value = String(valTok.value);
-        numericValue = valTok.value;
-      } else if (valTok.type === 'number') {
+        value = String(vt.value);
+        numericValue = vt.value;
+      } else if (vt.type === 'number') {
         this.advance();
-        value = String(valTok.value);
-      } else if (valTok.type === 'string') {
+        value = String(vt.value);
+      } else if (vt.type === 'string') {
         this.advance();
-        value = valTok.value;
-      } else if (valTok.type === 'identifier') {
-        let val = valTok.value;
-        const firstSpan = this.currentSpan();
-        let lastEnd = firstSpan.offset + firstSpan.len;
+        value = vt.value;
+      } else if (vt.type === 'identifier') {
+        let val = vt.value;
+        let lastEnd = this.currentSpan().offset + this.currentSpan().len;
         this.advance();
 
         while (!this.checkEof()) {
-          const dashSpan = this.currentSpan();
           const dashTok = this.peekToken();
+          const dashSpan = this.currentSpan();
           const isSingleDash =
-            ((dashTok.type === 'airDash' && dashTok.count === 1) ||
-              dashTok.type === 'minus') &&
+            ((dashTok.type === 'airDash' && dashTok.count === 1) || dashTok.type === 'minus') &&
             dashSpan.offset === lastEnd;
           if (!isSingleDash) break;
-
           this.advance();
           val += '-';
           lastEnd = dashSpan.offset + dashSpan.len;
-
-          const partSpan = this.currentSpan();
           const partTok = this.peekToken();
-          if (partSpan.offset === lastEnd && partTok.type === 'identifier') {
+          const partSpan = this.currentSpan();
+          if (partTok.type === 'identifier' && partSpan.offset === lastEnd) {
             this.advance();
             val += partTok.value;
             lastEnd = partSpan.offset + partSpan.len;
           }
         }
         value = val;
-      } else if (valTok.type === 'openBracket') {
+      } else if (vt.type === 'openBracket') {
         value = this.parseUiModifierBracket(key);
       } else {
         throw this.errAtCurrent(
-          `valor inesperado ${tokenKindName(valTok)} después de '~${key}:'`
+          `valor inesperado ${tokenKindName(vt)} después de '~${key}:'`
         );
       }
     }
@@ -3220,64 +3235,62 @@ export class ParserV2 {
         throw this.errAtCurrent(`corchete '[' sin cierre ']' en modificador '~${key}:'`);
       }
       const span = this.currentSpan();
-      const t = this.peekToken();
-      if (t.type === 'openBracket') {
+      const tok = this.peekToken();
+      if (tok.type === 'openBracket') {
         depth++;
         inner += '[';
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'closeBracket') {
+      } else if (tok.type === 'closeBracket') {
         depth--;
         this.advance();
         if (depth > 0) {
           inner += ']';
           lastEnd = span.offset + span.len;
         }
-      } else if (t.type === 'identifier' || t.type === 'string') {
+      } else if (
+        tok.type === 'identifier' ||
+        tok.type === 'string' ||
+        tok.type === 'integer' ||
+        tok.type === 'number'
+      ) {
         if (span.offset > lastEnd && inner.length > 0 && !inner.endsWith('[')) {
           inner += ' ';
         }
-        inner += t.value;
+        inner += String(tok.value);
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'integer' || t.type === 'number') {
-        if (span.offset > lastEnd && inner.length > 0 && !inner.endsWith('[')) {
-          inner += ' ';
-        }
-        inner += String(t.value);
+      } else if (tok.type === 'airDash') {
+        inner += '-'.repeat(tok.count);
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'airDash') {
-        inner += '-'.repeat(t.count);
-        this.advance();
-        lastEnd = span.offset + span.len;
-      } else if (t.type === 'minus') {
+      } else if (tok.type === 'minus') {
         inner += '-';
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'comma') {
+      } else if (tok.type === 'comma') {
         inner += ',';
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'arrow') {
+      } else if (tok.type === 'arrow') {
         inner += '->';
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'plus') {
+      } else if (tok.type === 'plus') {
         inner += '+';
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'slash') {
+      } else if (tok.type === 'slash') {
         inner += '/';
         this.advance();
         lastEnd = span.offset + span.len;
-      } else if (t.type === 'colon') {
+      } else if (tok.type === 'colon') {
         inner += ':';
         this.advance();
         lastEnd = span.offset + span.len;
       } else {
         throw this.errAtCurrent(
-          `token inesperado ${tokenKindName(t)} dentro de '[...]' en modificador '~${key}:'`
+          `token inesperado ${tokenKindName(tok)} dentro de '[...]' en modificador '~${key}:'`
         );
       }
     }
@@ -3291,32 +3304,32 @@ export class ParserV2 {
     pushToSection: boolean
   ): void {
     for (const m of mods) {
-      const kl = m.key.toLowerCase();
+      const lowerKey = m.key.toLowerCase();
       const vibe = resolveVibeTokens(m.key);
       if (vibe) {
         section.vibe = vibe;
-      } else if (kl === 'aire' && m.numericValue !== undefined) {
+      } else if (lowerKey === 'aire' && m.numericValue !== undefined) {
         const clamped = Math.max(0, Math.min(255, Math.trunc(m.numericValue)));
-        section.airScale = { kind: 'Explicit', value: clamped };
-      } else if (kl === 'alinear' && m.value !== undefined) {
+        section.airScale = { kind: 'Explicit', value: clamped } satisfies AirScale;
+      } else if (lowerKey === 'alinear' && m.value !== undefined) {
         const align = parseUiAlign(m.value);
         if (align) section.align = align;
-      } else if (kl === 'tipo' && m.value !== undefined) {
+      } else if (lowerKey === 'tipo' && m.value !== undefined) {
         const scale = parseUiTypographyScale(m.value);
         if (scale) section.typographyScale = scale;
-      } else if (kl === 'grid' && m.value !== undefined) {
+      } else if (lowerKey === 'grid' && m.value !== undefined) {
         const grid = parseUiGridSpec(m.value);
         if (grid) section.grid = grid;
-      } else if (kl === 'foco') {
-        section.focus = m.value ?? 'activo';
-      } else if (kl === 'activo') {
-        const parsedBool = m.value !== undefined ? parseUiBool(m.value) : undefined;
-        section.active = parsedBool !== undefined ? parsedBool : true;
-      } else if (kl === 'componente' && m.value !== undefined) {
+      } else if ((lowerKey === 'componente' || lowerKey === 'component') && m.value !== undefined) {
         section.componente = m.value;
+      } else if (lowerKey === 'foco') {
+        section.focus = m.value ?? 'activo';
+      } else if (lowerKey === 'activo') {
+        const active = m.value !== undefined ? parseUiBool(m.value) : true;
+        section.active = active ?? true;
       }
       if (pushToSection) {
-        section.modifiers.push({ ...m });
+        section.modifiers.push(m);
       }
     }
   }
@@ -3456,6 +3469,242 @@ export class ParserV2 {
     }
   }
 
+  // ---- Navegación Fractal (v3.2.a) ----
+
+  private parseSignedNumber(): number {
+    const sign = this.consumeOptional('minus') ? -1.0 : 1.0;
+    return sign * this.expectNumber();
+  }
+
+  private isNodoTopLevelBoundary(): boolean {
+    const ident = this.peekIdentifier();
+    if (ident !== null) {
+      const up = ident.toUpperCase();
+      if (
+        up === 'RIMA' ||
+        up === 'VERSION' ||
+        up === 'AUTOR' ||
+        up === 'HASH' ||
+        up === 'FIRMA' ||
+        up === 'MANIFIESTO' ||
+        up === 'INDICE' ||
+        up === 'HISTORIAL' ||
+        up === 'SEED' ||
+        up === 'TELEMETRIA' ||
+        up === 'TELEMETRÍA' ||
+        up === 'RECURSOS' ||
+        up === 'COMPOSICION' ||
+        up === 'MODULOS' ||
+        up === 'MODULO' ||
+        up === 'LLAMAR' ||
+        up === 'INVARIANT' ||
+        up === 'FRECUENCIAS' ||
+        up === 'TOPOLOGICOS' ||
+        up === 'REFERENCIA' ||
+        up === 'SNAPSHOT' ||
+        up === 'CAUSAL' ||
+        up === 'ORDEN' ||
+        up === 'RESONANCIA' ||
+        up === 'TRAYECTORIA' ||
+        up === 'ARMONICOS' ||
+        up === 'RESIDUO' ||
+        up === 'NODO' ||
+        up === 'PESOS'
+      ) {
+        return true;
+      }
+      if (up === 'UI' && this.tokens[this.pos + 1]?.token.type === 'colon') {
+        return true;
+      }
+    }
+    return (
+      this.peekWindRoseSlot() !== null ||
+      (this.check('glyphMap') && this.peekWindRoseSlotAt(1) !== null)
+    );
+  }
+
+  private parseNodoStringOrIdent(): string {
+    const t = this.peekToken();
+    if (t.type === 'string' || t.type === 'identifier') {
+      this.advance();
+      return t.value;
+    }
+    throw this.errAtCurrent(
+      `se esperaba string o identificador en NODO, se encontró ${tokenKindName(t)}`
+    );
+  }
+
+  private parseNodoPosition(): NavPosition {
+    if (this.check('colon')) {
+      this.advance();
+    }
+    this.expect('openBracket');
+    const x = this.parseSignedNumber();
+    this.expect('comma');
+    const y = this.parseSignedNumber();
+    const zoom = this.consumeOptional('comma') ? this.parseSignedNumber() : 0.0;
+    this.expect('closeBracket');
+    return { x, y, zoom };
+  }
+
+  private parseNodoContent(): NavContent {
+    if (this.check('colon')) {
+      this.advance();
+    }
+    const kind = this.expectIdentifier();
+    switch (kind.toLowerCase()) {
+      case 'texto':
+      case 'text': {
+        this.expect('openBracket');
+        const value = this.expectString();
+        this.expect('closeBracket');
+        return { kind: 'Texto', value };
+      }
+      case 'residuo': {
+        this.expect('openBracket');
+        const id = this.parseNodoStringOrIdent();
+        this.expect('closeBracket');
+        return { kind: 'Residuo', id };
+      }
+      case 'modulo':
+      case 'módulo': {
+        this.expect('openBracket');
+        const id = this.parseNodoStringOrIdent();
+        this.expect('closeBracket');
+        return { kind: 'Modulo', id };
+      }
+      case 'vacio':
+      case 'vacío':
+      case 'empty': {
+        if (this.consumeOptional('openBracket')) {
+          this.expect('closeBracket');
+        }
+        return { kind: 'Vacio' };
+      }
+      default:
+        throw this.errAtCurrent(
+          `tipo de Contenido inválido en NODO: '${kind}' (esperado Texto, Residuo, Modulo o Vacio)`
+        );
+    }
+  }
+
+  private parseNodo(start: Span): Statement {
+    this.expectKeyword('NODO');
+    this.expect('colon');
+    const id = this.parseNodoStringOrIdent();
+    const node = createEmptyNavNode(id);
+
+    while (true) {
+      while (this.check('newline') || this.check('bar') || this.check('comment')) {
+        this.advance();
+      }
+      if (this.consumeOptional('semicolon')) {
+        break;
+      }
+      if (this.checkEof() || this.isNodoTopLevelBoundary()) {
+        break;
+      }
+
+      const field = this.expectIdentifier();
+      switch (field.toLowerCase()) {
+        case 'padre':
+        case 'parent': {
+          let val: string;
+          if (this.check('colon')) {
+            this.advance();
+            val = this.parseNodoStringOrIdent();
+          } else {
+            this.expect('openBracket');
+            val = this.parseNodoStringOrIdent();
+            this.expect('closeBracket');
+          }
+          if (val.trim().length > 0) {
+            node.padre = val;
+          }
+          break;
+        }
+        case 'posicion':
+        case 'posición':
+        case 'position':
+          node.posicion = this.parseNodoPosition();
+          break;
+        case 'icono':
+        case 'icon': {
+          if (this.check('colon')) {
+            this.advance();
+            node.icono = this.parseNodoStringOrIdent();
+          } else {
+            this.expect('openBracket');
+            node.icono = this.parseNodoStringOrIdent();
+            this.expect('closeBracket');
+          }
+          break;
+        }
+        case 'descripcion':
+        case 'descripción':
+        case 'description': {
+          if (this.check('colon')) {
+            this.advance();
+            node.descripcion = this.expectString();
+          } else {
+            this.expect('openBracket');
+            node.descripcion = this.expectString();
+            this.expect('closeBracket');
+          }
+          break;
+        }
+        case 'contenido':
+        case 'content':
+          node.contenido = this.parseNodoContent();
+          break;
+        case 'hijos':
+        case 'children': {
+          if (this.check('colon')) {
+            this.advance();
+          }
+          this.expect('openBracket');
+          while (!this.check('closeBracket') && !this.checkEof()) {
+            const childId = this.parseNodoStringOrIdent();
+            if (!node.hijos.includes(childId)) {
+              node.hijos.push(childId);
+            }
+            if (!this.consumeOptional('comma')) {
+              break;
+            }
+          }
+          this.expect('closeBracket');
+          break;
+        }
+        case 'editable': {
+          let raw: string;
+          if (this.check('colon')) {
+            this.advance();
+            raw = this.parseNodoStringOrIdent();
+          } else {
+            this.expect('openBracket');
+            raw = this.parseNodoStringOrIdent();
+            this.expect('closeBracket');
+          }
+          const lower = raw.toLowerCase();
+          if (lower === 'true' || lower === 'si' || lower === 'sí' || lower === '1') {
+            node.editable = true;
+          } else if (lower === 'false' || lower === 'no' || lower === '0') {
+            node.editable = false;
+          } else {
+            throw this.errAtCurrent(
+              `valor inválido para Editable en NODO: '${raw}' (esperado true o false)`
+            );
+          }
+          break;
+        }
+        default:
+          throw this.errAtCurrent(`campo desconocido en NODO '${node.id}': '${field}'`);
+      }
+    }
+
+    return spanned<StatementKind>({ kind: 'Nodo', node }, start);
+  }
+
   private errAtCurrent(msg: string): ParseError {
     return new ParseError(msg, this.currentSpan());
   }
@@ -3491,6 +3740,7 @@ function isV2Kind(kind: StatementKind): boolean {
     case 'Residue':
     case 'Weights':
     case 'UiSection':
+    case 'Nodo':
       return true;
     default:
       return false;

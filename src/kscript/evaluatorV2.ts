@@ -29,6 +29,7 @@ import type {
   DatoPermitido,
   TelemetriaWhitelistEntry,
   TelemetriaLogEntry,
+  ResiduoItem,
 } from './ast';
 import {
   buildTelemetriaWhitelist,
@@ -53,6 +54,11 @@ import { KSCRIPT_VERBS } from './dictionary';
 import { MLDSA44Engine, Blake3, type MLDSAPrivateKey } from '../koko/crypto';
 import { ParserV2 } from './parserV2';
 import { decompressBytesGzipSync, isGzipCodificacion } from '../lib/kokoCompression';
+import {
+  cloneNavNode,
+  type KokoNavTree,
+  type NavNode,
+} from './navAst';
 import {
   buildUiTreeFromSections,
   type KokoUiSection,
@@ -126,6 +132,11 @@ export type EvalErrorDetail =
   | { kind: 'ExplicitlyForbidden'; module: string; action: string }
   | { kind: 'TelemetryRequired'; modulo: string; action: string }
   | { kind: 'TelemetryViolation'; modulo: string; dato: string; destino: string; motivo: string }
+  | { kind: 'NavDuplicateNode'; id: string }
+  | { kind: 'NavParentNotFound'; node: string; parent: string }
+  | { kind: 'NavChildNotFound'; node: string; child: string }
+  | { kind: 'NavCycleDetected'; node: string }
+  | { kind: 'NavReferenceNotFound'; node: string; refKind: string; target: string }
   | { kind: 'NotImplemented'; verb: string; subject: string }
   | { kind: 'UnknownVerb'; verb: string }
   | { kind: 'Other'; message: string };
@@ -172,6 +183,16 @@ function formatEvalError(d: EvalErrorDetail): string {
       return `red bloqueada para módulo '${d.modulo}': el archivo no declara bloque TELEMETRIA para '${d.action}'`;
     case 'TelemetryViolation':
       return `violación de telemetría en '${d.modulo}': dato '${d.dato}' -> '${d.destino}' (${d.motivo})`;
+    case 'NavDuplicateNode':
+      return `nodo de navegación duplicado: '${d.id}'`;
+    case 'NavParentNotFound':
+      return `nodo padre '${d.parent}' referenciado por '${d.node}' no existe`;
+    case 'NavChildNotFound':
+      return `nodo hijo '${d.child}' declarado por '${d.node}' no existe`;
+    case 'NavCycleDetected':
+      return `ciclo detectado en árbol de navegación NODO en '${d.node}'`;
+    case 'NavReferenceNotFound':
+      return `referencia ${d.refKind} '${d.target}' en NODO '${d.node}' no existe`;
     case 'NotImplemented':
       return `verbo '${d.verb}' sobre sujeto '${d.subject}' no implementado en MVP`;
     case 'UnknownVerb':
@@ -269,6 +290,8 @@ export interface ExecutionContext {
   layout: LayoutSection[];
   layoutTrees: LayoutTree[];
   uiSections: KokoUiSection[];
+  navNodes: NavNode[];
+  navTree?: KokoNavTree;
   manifiesto?: Manifiesto;
   indice: IndexBlock;
   historial?: HistorialBlock;
@@ -290,6 +313,9 @@ export interface ExecutionContext {
   residuoRenderizable?: string;
   residuoAudio?: string;
   residuo3d?: string;
+  residuoCaption?: string;
+  residuoItems: ResiduoItem[];
+  residuoIds: Set<string>;
   hasResidue: boolean;
   residueTipo?: string;
   residueBytes?: Uint8Array;
@@ -327,6 +353,8 @@ export function createContext(): ExecutionContext {
     layout: [],
     layoutTrees: [],
     uiSections: [],
+    navNodes: [],
+    navTree: undefined,
     manifiesto: undefined,
     indice: { modules: [] },
     historial: undefined,
@@ -348,6 +376,9 @@ export function createContext(): ExecutionContext {
     residuoRenderizable: undefined,
     residuoAudio: undefined,
     residuo3d: undefined,
+    residuoCaption: undefined,
+    residuoItems: [],
+    residuoIds: new Set(),
     hasResidue: false,
     residueTipo: undefined,
     residueBytes: undefined,
@@ -372,6 +403,7 @@ export interface EvaluationResult {
   layout?: LayoutSection[];
   layoutTrees?: LayoutTree[];
   uiTree?: KokoUiTree;
+  nav_tree?: KokoNavTree;
   manifiesto?: Manifiesto;
   indice: IndexBlock;
   historial?: HistorialBlock;
@@ -390,6 +422,8 @@ export interface EvaluationResult {
   residuo_renderizable?: string;
   residuo_audio?: string;
   residuo_3d?: string;
+  residuo_caption?: string;
+  residuo_items?: ResiduoItem[];
   compressionStats?: CompressionStats;
   workerStats?: WorkerExecutionStats;
   lastValue: Value;
@@ -674,6 +708,7 @@ export class Evaluator {
     // Fase 2: validar presupuestos RECURSOS, INDICE, capacidades, invariantes, Manifiesto <-> Residuo y FIRMA
     Evaluator.validateRecursos(ctx);
     Evaluator.validateIndice(ctx);
+    Evaluator.validateNavTree(ctx);
     Evaluator.validateModuleCalls(ctx);
     Evaluator.validateInvariants(ctx);
     Evaluator.validateManifiesto(ctx);
@@ -895,6 +930,16 @@ export class Evaluator {
       ...(ctx.uiSections.length > 0
         ? { uiTree: buildUiTreeFromSections(ctx.uiSections) }
         : {}),
+      ...(ctx.navTree
+        ? {
+            nav_tree: {
+              nodes: ctx.navTree.nodes.map(cloneNavNode),
+              ...(ctx.navTree.root_node !== undefined
+                ? { root_node: ctx.navTree.root_node }
+                : {}),
+            },
+          }
+        : {}),
       ...(ctx.manifiesto ? { manifiesto: ctx.manifiesto } : {}),
       indice: {
         modules: ctx.indice.modules.map((m) => ({
@@ -933,6 +978,10 @@ export class Evaluator {
       ...(ctx.residuoRenderizable ? { residuo_renderizable: ctx.residuoRenderizable } : {}),
       ...(ctx.residuoAudio ? { residuo_audio: ctx.residuoAudio } : {}),
       ...(ctx.residuo3d ? { residuo_3d: ctx.residuo3d } : {}),
+      ...(ctx.residuoCaption !== undefined ? { residuo_caption: ctx.residuoCaption } : {}),
+      ...(ctx.residuoItems.length > 0
+        ? { residuo_items: ctx.residuoItems.map((item) => ({ ...item })) }
+        : {}),
       ...(ctx.compressionStats ? { compressionStats: ctx.compressionStats } : {}),
       ...(ctx.workerStats ? { workerStats: ctx.workerStats } : {}),
       lastValue: ctx.lastResult,
@@ -1096,12 +1145,14 @@ export class Evaluator {
           const no_puede_llamar = mergeUniqueStrings(m.no_puede_llamar, entry?.no_puede_llamar);
           const restringido =
             capacidades.length > 0 || puede_llamar.length > 0 || no_puede_llamar.length > 0;
+          const descripcion = m.descripcion ?? entry?.descripcion;
           return {
             ...m,
             capacidades,
             puede_llamar,
             no_puede_llamar,
             restringido,
+            ...(descripcion !== undefined ? { descripcion } : {}),
             activo: !m.lazy,
             estado: m.lazy ? 'dormido_lazy' : 'activo',
           };
@@ -1358,6 +1409,8 @@ export class Evaluator {
         let declaredTipo: string | undefined;
         let declaredMime: string | undefined;
         let residueCodificacion: string | undefined;
+        let residueCaption: string | undefined;
+        const initialItemsLen = ctx.residuoItems.length;
 
         for (const p of node.params) {
           const kl = p.key.toLowerCase();
@@ -1374,6 +1427,27 @@ export class Evaluator {
             (p.value.kind === 'String' || p.value.kind === 'Identifier')
           ) {
             residueCodificacion = p.value.value;
+          } else if (
+            (kl === 'caption' ||
+              kl === 'alt' ||
+              kl === 'leyenda' ||
+              kl === 'epigrafe' ||
+              kl === 'epígrafe') &&
+            (p.value.kind === 'String' || p.value.kind === 'Identifier')
+          ) {
+            const trimmed = p.value.value.trim();
+            if (trimmed) {
+              residueCaption = trimmed;
+              ctx.residuoCaption = trimmed;
+            }
+          } else if (
+            (kl === 'id' || kl === 'nombre' || kl === 'name') &&
+            (p.value.kind === 'String' || p.value.kind === 'Identifier')
+          ) {
+            const trimmed = p.value.value.trim();
+            if (trimmed) {
+              ctx.residuoIds.add(trimmed);
+            }
           }
         }
 
@@ -1381,6 +1455,8 @@ export class Evaluator {
         const useGzip = isGzipCodificacion(activeCodificacion);
 
         const META_KEYS = new Set([
+          'id',
+          'name',
           'tipo',
           'type',
           'mime',
@@ -1390,6 +1466,11 @@ export class Evaluator {
           'codificación',
           'encoding',
           'descripcion',
+          'caption',
+          'alt',
+          'leyenda',
+          'epigrafe',
+          'epígrafe',
           'icono',
           'nombre',
           'algoritmo',
@@ -1518,6 +1599,8 @@ export class Evaluator {
               if (declaredMime !== undefined) {
                 if (declaredMime.includes('/')) {
                   finalMime = declaredMime;
+                } else if (declaredMime.toLowerCase() === 'ogg' && rd.mimeType === 'audio/opus') {
+                  finalMime = 'audio/ogg';
                 } else if (rd.mimeType.startsWith('audio/')) {
                   finalMime = rd.mimeType;
                 } else {
@@ -1525,6 +1608,8 @@ export class Evaluator {
                   if (m === 'mp3') finalMime = 'audio/mp3';
                   else if (m === 'mpeg') finalMime = 'audio/mpeg';
                   else if (m === 'ogg') finalMime = 'audio/ogg';
+                  else if (m === 'opus') finalMime = 'audio/opus';
+                  else if (m === 'aac') finalMime = 'audio/aac';
                   else if (m === 'wav') finalMime = 'audio/wav';
                   else finalMime = sniffAudioMime(rd.bytes) ?? 'audio/wav';
                 }
@@ -1533,7 +1618,14 @@ export class Evaluator {
               } else {
                 finalMime = sniffAudioMime(rd.bytes) ?? 'audio/wav';
               }
-              ctx.residuoAudio = `data:${finalMime};base64,${rd.base64}`;
+              const dataUrl = `data:${finalMime};base64,${rd.base64}`;
+              ctx.residuoAudio = dataUrl;
+              ctx.residuoItems.push({
+                tipo: declaredTipo ?? 'audio',
+                mime: finalMime,
+                dataUrl,
+                ...(residueCaption !== undefined ? { caption: residueCaption } : {}),
+              });
               ctx.history.push(
                 `residue decoded audio: ${finalMime} (${rd.bytes.length} bytes)`
               );
@@ -1556,7 +1648,14 @@ export class Evaluator {
               } else {
                 finalMime = sniff3dMime(rd.bytes) ?? 'model/gltf-binary';
               }
-              ctx.residuo3d = `data:${finalMime};base64,${rd.base64}`;
+              const dataUrl = `data:${finalMime};base64,${rd.base64}`;
+              ctx.residuo3d = dataUrl;
+              ctx.residuoItems.push({
+                tipo: declaredTipo ?? '3d',
+                mime: finalMime,
+                dataUrl,
+                ...(residueCaption !== undefined ? { caption: residueCaption } : {}),
+              });
               ctx.history.push(
                 `residue decoded 3d: ${finalMime} (${rd.bytes.length} bytes)`
               );
@@ -1571,12 +1670,26 @@ export class Evaluator {
                   : rd.mimeType.startsWith('image/')
                     ? rd.mimeType
                     : sniffImageMime(rd.bytes) ?? 'image/png';
-              ctx.residuoRenderizable = `data:${finalMime};base64,${rd.base64}`;
+              const dataUrl = `data:${finalMime};base64,${rd.base64}`;
+              ctx.residuoRenderizable = dataUrl;
+              ctx.residuoItems.push({
+                tipo: declaredTipo ?? 'image',
+                mime: finalMime,
+                dataUrl,
+                ...(residueCaption !== undefined ? { caption: residueCaption } : {}),
+              });
               ctx.history.push(
                 `residue decoded image: ${finalMime} (${rd.bytes.length} bytes)`
               );
             }
           }
+        }
+        if (ctx.residuoItems.length === initialItemsLen && residueCaption !== undefined) {
+          ctx.residuoItems.push({
+            ...(declaredTipo !== undefined ? { tipo: declaredTipo } : {}),
+            ...(declaredMime !== undefined ? { mime: declaredMime } : {}),
+            caption: residueCaption,
+          });
         }
         ctx.history.push(`residue: ${node.params.length} params`);
         return;
@@ -1668,6 +1781,11 @@ export class Evaluator {
         ctx.history.push(
           `ui section '${node.section.name}': ${node.section.windRose.declaredSlots.length} slots`
         );
+        return;
+
+      case 'Nodo':
+        ctx.navNodes.push(cloneNavNode(node.node));
+        ctx.history.push(`nodo declarado: '${node.node.id}'`);
         return;
 
       case 'ModuleCall':
@@ -2343,6 +2461,20 @@ export class Evaluator {
         tipo: expectedRaw,
       });
     }
+
+    const fmtRaw = ctx.manifiesto?.formato;
+    if (fmtRaw !== undefined) {
+      const fmt = fmtRaw.trim().toLowerCase();
+      if (fmt === 'avif' || fmt === 'webp' || fmt === 'opus' || fmt === 'aac') {
+        const fmtOk = matchesMagicBytes(fmt, ctx.residueBytes ?? new Uint8Array(0));
+        if (fmtOk !== true) {
+          throw new EvalError({
+            kind: 'MagicBytesMismatch',
+            tipo: fmtRaw,
+          });
+        }
+      }
+    }
   }
 
   private static validateRecursos(ctx: ExecutionContext): void {
@@ -2384,6 +2516,126 @@ export class Evaluator {
         });
       }
     }
+  }
+
+  private static validateNavTree(ctx: ExecutionContext): void {
+    if (ctx.navNodes.length === 0) {
+      ctx.navTree = undefined;
+      return;
+    }
+
+    const nodes = ctx.navNodes.map(cloneNavNode);
+    const idToIdx = new Map<string, number>();
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (idToIdx.has(node.id)) {
+        throw new EvalError({ kind: 'NavDuplicateNode', id: node.id });
+      }
+      idToIdx.set(node.id, i);
+    }
+
+    // 1. Validar padres e hijos explícitos, y auto-asignar hijos a padres.
+    for (const node of nodes) {
+      if (node.padre !== undefined) {
+        const parentIdx = idToIdx.get(node.padre);
+        if (parentIdx === undefined) {
+          throw new EvalError({
+            kind: 'NavParentNotFound',
+            node: node.id,
+            parent: node.padre,
+          });
+        }
+        if (!nodes[parentIdx].hijos.includes(node.id)) {
+          nodes[parentIdx].hijos.push(node.id);
+        }
+      }
+      for (const childId of node.hijos) {
+        if (!idToIdx.has(childId)) {
+          throw new EvalError({
+            kind: 'NavChildNotFound',
+            node: node.id,
+            child: childId,
+          });
+        }
+      }
+    }
+
+    // 2. Detectar ciclos en cadenas `padre` (ej. A -> B -> A o A -> A).
+    const color = new Uint8Array(nodes.length); // 0 unvisited, 1 visiting, 2 visited
+    for (let startIdx = 0; startIdx < nodes.length; startIdx++) {
+      if (color[startIdx] !== 0) continue;
+      let curr: number | undefined = startIdx;
+      const pathIndices: number[] = [];
+      while (curr !== undefined) {
+        if (color[curr] === 1) {
+          throw new EvalError({ kind: 'NavCycleDetected', node: nodes[curr].id });
+        }
+        if (color[curr] === 2) break;
+        color[curr] = 1;
+        pathIndices.push(curr);
+        const parentId: string | undefined = nodes[curr].padre;
+        curr = parentId !== undefined ? idToIdx.get(parentId) : undefined;
+      }
+      for (const idx of pathIndices) {
+        color[idx] = 2;
+      }
+    }
+
+    // 2b. Detectar ciclos en `hijos` explícitos.
+    const childColor = new Uint8Array(nodes.length);
+    const dfsChildren = (idx: number): void => {
+      childColor[idx] = 1;
+      for (const childId of nodes[idx].hijos) {
+        const cIdx = idToIdx.get(childId);
+        if (cIdx === undefined) continue;
+        if (childColor[cIdx] === 1) {
+          throw new EvalError({ kind: 'NavCycleDetected', node: nodes[cIdx].id });
+        }
+        if (childColor[cIdx] === 0) {
+          dfsChildren(cIdx);
+        }
+      }
+      childColor[idx] = 2;
+    };
+    for (let i = 0; i < nodes.length; i++) {
+      if (childColor[i] === 0) {
+        dfsChildren(i);
+      }
+    }
+
+    // 3. Validar referencias `Residuo` y `Modulo`.
+    const moduleNames = new Set<string>();
+    for (const m of ctx.modulos) moduleNames.add(m.nombre);
+    for (const e of ctx.indice.modules) moduleNames.add(e.name);
+
+    for (const node of nodes) {
+      if (!node.contenido) continue;
+      if (node.contenido.kind === 'Residuo') {
+        if (!ctx.residuoIds.has(node.contenido.id)) {
+          throw new EvalError({
+            kind: 'NavReferenceNotFound',
+            node: node.id,
+            refKind: 'Residuo',
+            target: node.contenido.id,
+          });
+        }
+      } else if (node.contenido.kind === 'Modulo') {
+        if (!moduleNames.has(node.contenido.id)) {
+          throw new EvalError({
+            kind: 'NavReferenceNotFound',
+            node: node.id,
+            refKind: 'Modulo',
+            target: node.contenido.id,
+          });
+        }
+      }
+    }
+
+    const rootNode = nodes.find((n) => n.padre === undefined)?.id;
+    ctx.navTree = {
+      nodes,
+      ...(rootNode !== undefined ? { root_node: rootNode } : {}),
+    };
   }
 
   private static validateIndice(ctx: ExecutionContext): void {
@@ -3152,6 +3404,7 @@ function cloneSeed(seed: Seed): Seed {
     changes: seed.changes.map((c) => ({ ...c })),
     ...(seed.firma ? { firma: { ...seed.firma } } : {}),
     changelog: seed.changelog,
+    ...(seed.resumen !== undefined ? { resumen: seed.resumen } : {}),
   };
 }
 
@@ -3555,6 +3808,7 @@ export interface CreateSeedOptions {
   id?: string;
   target?: string;
   changelog?: string;
+  resumen?: string;
   privateKey?: MLDSAPrivateKey | Uint8Array;
   publicKey?: Uint8Array;
 }
@@ -3619,6 +3873,7 @@ export function createSeed(
     after_root: afterRoot,
     changes,
     changelog: options?.changelog ?? 'delta update',
+    ...(options?.resumen !== undefined ? { resumen: options.resumen } : {}),
   };
 
   if (options?.privateKey) {

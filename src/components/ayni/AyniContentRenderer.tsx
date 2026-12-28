@@ -1,10 +1,15 @@
-// Ayni Content Renderer (Fase C.a)
-// Renderiza texto con guiones de aire e interpolación de spans.
+// Ayni Content Renderer (Fase C.a + v3.1 Accesibilidad)
+// Renderiza texto con guiones de aire e interpolación de spans, o imágenes con caption accesible.
 
 import React from 'react';
+import { useAyniAccessibleMode } from './AyniAccessibilityContext';
 
 export interface AyniContentRendererProps {
-  content: string;
+  content?: string;
+  src?: string;
+  alt?: string;
+  caption?: string;
+  accessibleMode?: boolean;
   className?: string;
   style?: React.CSSProperties;
 }
@@ -29,10 +34,59 @@ export function parseAirSegments(text: string): { segments: string[]; airCounts:
 }
 
 export const AyniContentRenderer: React.FC<AyniContentRendererProps> = ({
-  content,
+  content = '',
+  src,
+  alt,
+  caption,
+  accessibleMode,
   className = '',
   style = {},
 }) => {
+  const isAccessible = useAyniAccessibleMode(accessibleMode);
+
+  if (src) {
+    const resolvedCaption = caption?.trim() || undefined;
+    const resolvedAlt = resolvedCaption ?? alt ?? '';
+    return (
+      <figure
+        data-testid="ayni-content-renderer"
+        tabIndex={resolvedCaption ? 0 : undefined}
+        style={style}
+        className={`group flex flex-col gap-1.5 font-['Nunito',sans-serif] rounded-2xl focus:outline-none ${
+          isAccessible
+            ? 'focus:ring-2 focus:ring-[#1D1D1B]'
+            : 'focus:ring-2 focus:ring-[#af9aca]/60'
+        } ${className}`}
+      >
+        <div
+          className={`overflow-hidden rounded-xl ${
+            isAccessible
+              ? 'border-2 border-[#1D1D1B] bg-white'
+              : 'border border-[#af9aca]/30 bg-black/5'
+          }`}
+        >
+          <img
+            src={src}
+            alt={resolvedAlt}
+            className="w-full h-auto max-h-64 object-contain block"
+          />
+        </div>
+        {resolvedCaption && (
+          <figcaption
+            data-testid="ayni-image-caption"
+            className={`px-2 py-1 text-xs rounded-lg transition-opacity duration-200 ${
+              isAccessible
+                ? 'opacity-100 text-[#1D1D1B] font-semibold bg-white border border-[#1D1D1B]/40'
+                : 'opacity-0 group-hover:opacity-100 group-focus:opacity-100 group-focus-within:opacity-100 text-[#1D1D1B]/75 bg-white/75'
+            }`}
+          >
+            {resolvedCaption}
+          </figcaption>
+        )}
+      </figure>
+    );
+  }
+
   const { segments, airCounts } = parseAirSegments(content);
 
   return (

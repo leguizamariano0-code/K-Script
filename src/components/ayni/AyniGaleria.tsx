@@ -2,11 +2,21 @@ import React, { useState } from 'react';
 import { Image as ImageIcon, X, ZoomIn, Sparkles } from 'lucide-react';
 import type { KokoUiSection } from '../../kscript/uiAst';
 
+import { useAyniAccessibleMode } from './AyniAccessibilityContext';
+
 export interface AyniGaleriaProps {
   section: KokoUiSection;
+  descripcion?: string;
+  accessibleMode?: boolean;
 }
 
-export const AyniGaleria: React.FC<AyniGaleriaProps> = ({ section }) => {
+export const AyniGaleria: React.FC<AyniGaleriaProps> = ({
+  section,
+  descripcion,
+  accessibleMode,
+}) => {
+  const isAccessible = useAyniAccessibleMode(accessibleMode);
+  const resolvedDescripcion = descripcion?.trim() || undefined;
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
 
   const images = [
@@ -21,7 +31,16 @@ export const AyniGaleria: React.FC<AyniGaleriaProps> = ({ section }) => {
   return (
     <div
       data-testid="ayni-galeria"
-      className="flex flex-col rounded-[var(--radius)] bg-white/70 backdrop-blur-[var(--blur)] border border-[var(--primary)]/40 shadow-xl p-6 text-[var(--text)] w-full font-['Nunito',sans-serif]"
+      role="region"
+      aria-label={resolvedDescripcion}
+      className="flex flex-col gap-1.5 w-full"
+    >
+    <div
+      className={`flex flex-col rounded-[var(--radius)] backdrop-blur-[var(--blur)] shadow-xl p-6 text-[var(--text)] w-full font-['Nunito',sans-serif] ${
+        isAccessible
+          ? 'bg-white border-2 border-[#1D1D1B] contrast-125'
+          : 'bg-white/70 border border-[var(--primary)]/40'
+      }`}
     >
       <div className="flex items-center justify-between border-b border-[var(--primary)]/20 pb-4 mb-6">
         <div className="flex items-center gap-2.5">
@@ -79,6 +98,15 @@ export const AyniGaleria: React.FC<AyniGaleriaProps> = ({ section }) => {
             <img src={selectedImage} alt="Vista Ampliada" className="max-w-full max-h-[85vh] object-contain" />
           </div>
         </div>
+      )}
+    </div>
+      {isAccessible && resolvedDescripcion && (
+        <p
+          data-testid="ayni-component-descripcion"
+          className="px-2 text-xs text-[#4A4A48] font-medium"
+        >
+          {resolvedDescripcion}
+        </p>
       )}
     </div>
   );

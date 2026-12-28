@@ -2,11 +2,21 @@ import React, { useState } from 'react';
 import { Layers, Sliders, Brush, Square, Circle, Eraser, Move, Sparkles } from 'lucide-react';
 import type { KokoUiSection } from '../../kscript/uiAst';
 
+import { useAyniAccessibleMode } from './AyniAccessibilityContext';
+
 export interface AyniEditorProps {
   section: KokoUiSection;
+  descripcion?: string;
+  accessibleMode?: boolean;
 }
 
-export const AyniEditor: React.FC<AyniEditorProps> = ({ section }) => {
+export const AyniEditor: React.FC<AyniEditorProps> = ({
+  section,
+  descripcion,
+  accessibleMode,
+}) => {
+  const isAccessible = useAyniAccessibleMode(accessibleMode);
+  const resolvedDescripcion = descripcion?.trim() || undefined;
   const [activeTool, setActiveTool] = useState<'pincel' | 'mover' | 'borrador' | 'forma'>('pincel');
   const [layers, setLayers] = useState([
     { id: 1, name: 'Capa Humus Base', visible: true, opacity: 1.0 },
@@ -17,7 +27,16 @@ export const AyniEditor: React.FC<AyniEditorProps> = ({ section }) => {
   return (
     <div
       data-testid="ayni-editor"
-      className="flex flex-col md:flex-row rounded-[var(--radius)] bg-white/70 backdrop-blur-[var(--blur)] border border-[var(--primary)]/40 shadow-xl overflow-hidden text-[var(--text)] w-full font-['Nunito',sans-serif] min-h-[500px]"
+      role="application"
+      aria-label={resolvedDescripcion}
+      className="flex flex-col gap-1.5 w-full"
+    >
+    <div
+      className={`flex flex-col md:flex-row rounded-[var(--radius)] backdrop-blur-[var(--blur)] shadow-xl overflow-hidden text-[var(--text)] w-full font-['Nunito',sans-serif] min-h-[500px] ${
+        isAccessible
+          ? 'bg-white border-2 border-[#1D1D1B] contrast-125'
+          : 'bg-white/70 border border-[var(--primary)]/40'
+      }`}
     >
       {/* Panel de Herramientas Lateral (~hover:iluminar) */}
       <div className="w-full md:w-20 bg-black/5 border-r border-[var(--primary)]/20 p-3 flex md:flex-col items-center justify-between gap-3">
@@ -107,6 +126,15 @@ export const AyniEditor: React.FC<AyniEditorProps> = ({ section }) => {
           ))}
         </div>
       </div>
+    </div>
+      {isAccessible && resolvedDescripcion && (
+        <p
+          data-testid="ayni-component-descripcion"
+          className="px-2 text-xs text-[#4A4A48] font-medium"
+        >
+          {resolvedDescripcion}
+        </p>
+      )}
     </div>
   );
 };

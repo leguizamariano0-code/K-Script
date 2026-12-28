@@ -1,0 +1,70 @@
+name: Build WASM
+
+on:
+  push:
+    branches: [ main, master, develop ]
+    paths:
+      - 'korivm/**'
+      - '.github/workflows/build-wasm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-wasm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-wasm:
+    name: Build & commit korivm WASM
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Install Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: korivm
+
+      - name: Install wasm-pack
+        run: |
+          if ! command -v wasm-pack >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
+          fi
+          wasm-pack --version
+
+      - name: Build WASM package
+        run: wasm-pack build korivm --target web --release
+
+      - name: Copy generated WASM files to src/kscript/wasm/
+        run: |
+          mkdir -p src/kscript/wasm
+          for f in korivm.js korivm.d.ts korivm_bg.wasm korivm_bg.wasm.d.ts; do
+            test -f "korivm/pkg/$f"
+            cp "korivm/pkg/$f" "src/kscript/wasm/$f"
+          done
+          ls -lh src/kscript/wasm/
+
+      - name: Commit & push updated WASM files (if changed)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add src/kscript/wasm/korivm.js src/kscript/wasm/korivm.d.ts src/kscript/wasm/korivm_bg.wasm src/kscript/wasm/korivm_bg.wasm.d.ts
+          if git diff --cached --quiet; then
+            echo "No changes in src/kscript/wasm/; skipping commit."
+            exit 0
+          fi
+          git commit -m "chore(wasm): rebuild korivm_bg.wasm [skip ci]"
+          git pull --rebase --autostash origin "${{ github.ref_name }}"
+          git push origin "HEAD:${{ github.ref_name }}"

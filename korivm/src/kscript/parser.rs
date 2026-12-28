@@ -7,6 +7,7 @@
 use crate::kscript::ast::*;
 use crate::kscript::dictionary::KScriptDictionary;
 use crate::kscript::lexer::{Lexer, SpannedToken, Token};
+use crate::kscript::nav_ast::{NavContent, NavNode, NavPosition};
 use crate::kscript::ui_ast::{
     AirScale, KokoUiSection, ResponsiveMutation, UiContent, UiContentItem, UiGlyphLayout,
     UiGlyphOrientation, UiModifier, WindRoseSlot,
@@ -146,6 +147,7 @@ impl Parser {
                 "TRAYECTORIA" => return self.parse_trajectory(start),
                 "ARMONICOS" => return self.parse_harmonics(start),
                 "RESIDUO" => return self.parse_residue(start),
+                "NODO" => return self.parse_nodo(start),
                 "PESOS" => return self.parse_weights(start),
                 "UI" if self
                     .tokens
@@ -322,6 +324,7 @@ impl Parser {
             let mut capacidades: Vec<String> = Vec::new();
             let mut puede_llamar: Vec<String> = Vec::new();
             let mut no_puede_llamar: Vec<String> = Vec::new();
+            let mut descripcion: Option<String> = None;
 
             while self.consume_optional(&Token::Bar) {
                 let meta_key = self.expect_identifier()?.to_lowercase();
@@ -366,6 +369,22 @@ impl Parser {
                         self.consume_optional(&Token::Colon);
                         no_puede_llamar = self.parse_capability_list()?;
                     }
+                    "descripcion" | "descripción" | "description" => {
+                        self.consume_optional(&Token::Colon);
+                        if self.check(&Token::OpenBracket) {
+                            let val = self.parse_seed_bracket_value()?;
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() {
+                                descripcion = Some(trimmed.to_string());
+                            }
+                        } else if let Token::String(s) = self.peek_token().clone() {
+                            self.advance();
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                descripcion = Some(trimmed.to_string());
+                            }
+                        }
+                    }
                     _ => {
                         self.consume_optional(&Token::Colon);
                         if self.consume_optional(&Token::OpenBracket) {
@@ -393,6 +412,7 @@ impl Parser {
                 capacidades,
                 puede_llamar,
                 no_puede_llamar,
+                descripcion,
             });
         }
 
@@ -630,7 +650,8 @@ impl Parser {
         match ident.to_lowercase().as_str() {
             "id" | "nombre" | "name" | "target" | "before_root" | "beforeroot" | "before"
             | "after_root" | "afterroot" | "after" | "changelog" | "descripcion"
-            | "descripción" | "description" | "mensaje" | "cambio" | "change" => true,
+            | "descripción" | "description" | "mensaje" | "resumen" | "summary" | "cambio"
+            | "change" => true,
             "firma" => allow_firma,
             _ => false,
         }
@@ -888,6 +909,13 @@ impl Parser {
                 }
                 "changelog" | "descripcion" | "descripción" | "description" | "mensaje" => {
                     seed.changelog = self.parse_seed_bracket_value()?;
+                }
+                "resumen" | "summary" => {
+                    let val = self.parse_seed_bracket_value()?;
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        seed.resumen = Some(trimmed.to_string());
+                    }
                 }
                 "cambio" | "change" => {
                     seed.changes.push(self.parse_seed_change()?);
@@ -1495,6 +1523,9 @@ impl Parser {
                 | "no_puede_llamar"
                 | "nopuedellamar"
                 | "cannot_call"
+                | "descripcion"
+                | "descripción"
+                | "description"
         )
     }
 
@@ -1599,6 +1630,7 @@ impl Parser {
         let mut capacidades: Vec<String> = Vec::new();
         let mut puede_llamar: Vec<String> = Vec::new();
         let mut no_puede_llamar: Vec<String> = Vec::new();
+        let mut descripcion: Option<String> = None;
 
         // Soportar forma multilínea/nominal: `MODULO: confirmacion_transaccion`
         let is_bare_name = matches!(self.peek_token(), Token::Identifier(_) | Token::String(_))
@@ -1634,6 +1666,7 @@ impl Parser {
                     puede_llamar,
                     no_puede_llamar,
                     restringido: false,
+                    descripcion,
                 });
             }
         }
@@ -1704,6 +1737,12 @@ impl Parser {
                     "recurso" | "resource" | "src" | "imagen" | "audio" | "modelo" => {
                         recurso = val_str;
                     }
+                    "descripcion" | "descripción" | "description" => {
+                        let trimmed = val_str.trim();
+                        if !trimmed.is_empty() {
+                            descripcion = Some(trimmed.to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1736,6 +1775,7 @@ impl Parser {
             puede_llamar,
             no_puede_llamar,
             restringido,
+            descripcion,
         })
     }
 
@@ -3431,6 +3471,253 @@ impl Parser {
         }
     }
 
+    // ---- Navegación Fractal (v3.2.a) ----
+
+    fn parse_signed_number(&mut self) -> Result<f64, ParseError> {
+        let sign = if self.consume_optional(&Token::Minus) {
+            -1.0
+        } else {
+            1.0
+        };
+        let n = self.expect_number()?;
+        Ok(sign * n)
+    }
+
+    fn is_nodo_top_level_boundary(&self) -> bool {
+        if let Some(ident) = self.peek_identifier() {
+            let up = ident.to_uppercase();
+            if matches!(
+                up.as_str(),
+                "RIMA"
+                    | "VERSION"
+                    | "AUTOR"
+                    | "HASH"
+                    | "FIRMA"
+                    | "MANIFIESTO"
+                    | "INDICE"
+                    | "HISTORIAL"
+                    | "SEED"
+                    | "TELEMETRIA"
+                    | "TELEMETRÍA"
+                    | "RECURSOS"
+                    | "COMPOSICION"
+                    | "MODULOS"
+                    | "MODULO"
+                    | "LLAMAR"
+                    | "INVARIANT"
+                    | "FRECUENCIAS"
+                    | "TOPOLOGICOS"
+                    | "REFERENCIA"
+                    | "SNAPSHOT"
+                    | "CAUSAL"
+                    | "ORDEN"
+                    | "RESONANCIA"
+                    | "TRAYECTORIA"
+                    | "ARMONICOS"
+                    | "RESIDUO"
+                    | "NODO"
+                    | "PESOS"
+            ) {
+                return true;
+            }
+            if up == "UI"
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|st| matches!(st.0, Token::Colon))
+            {
+                return true;
+            }
+        }
+        self.peek_wind_rose_slot().is_some()
+            || (self.check(&Token::GlyphMap) && self.peek_wind_rose_slot_at(1).is_some())
+    }
+
+    fn parse_nodo_string_or_ident(&mut self) -> Result<String, ParseError> {
+        match self.peek_token().clone() {
+            Token::String(s) => {
+                self.advance();
+                Ok(s)
+            }
+            Token::Identifier(s) => {
+                self.advance();
+                Ok(s)
+            }
+            other => Err(self.err_at_current(format!(
+                "se esperaba string o identificador en NODO, se encontró {}",
+                other.kind_name()
+            ))),
+        }
+    }
+
+    fn parse_nodo_position(&mut self) -> Result<NavPosition, ParseError> {
+        if self.check(&Token::Colon) {
+            self.advance();
+        }
+        self.expect(&Token::OpenBracket)?;
+        let x = self.parse_signed_number()?;
+        self.expect(&Token::Comma)?;
+        let y = self.parse_signed_number()?;
+        let zoom = if self.consume_optional(&Token::Comma) {
+            self.parse_signed_number()?
+        } else {
+            0.0
+        };
+        self.expect(&Token::CloseBracket)?;
+        Ok(NavPosition { x, y, zoom })
+    }
+
+    fn parse_nodo_content(&mut self) -> Result<NavContent, ParseError> {
+        if self.check(&Token::Colon) {
+            self.advance();
+        }
+        let kind = self.expect_identifier()?;
+        match kind.to_lowercase().as_str() {
+            "texto" | "text" => {
+                self.expect(&Token::OpenBracket)?;
+                let val = self.expect_string()?;
+                self.expect(&Token::CloseBracket)?;
+                Ok(NavContent::Texto(val))
+            }
+            "residuo" => {
+                self.expect(&Token::OpenBracket)?;
+                let val = self.parse_nodo_string_or_ident()?;
+                self.expect(&Token::CloseBracket)?;
+                Ok(NavContent::Residuo(val))
+            }
+            "modulo" | "módulo" => {
+                self.expect(&Token::OpenBracket)?;
+                let val = self.parse_nodo_string_or_ident()?;
+                self.expect(&Token::CloseBracket)?;
+                Ok(NavContent::Modulo(val))
+            }
+            "vacio" | "vacío" | "empty" => {
+                if self.consume_optional(&Token::OpenBracket) {
+                    self.expect(&Token::CloseBracket)?;
+                }
+                Ok(NavContent::Vacio)
+            }
+            other => Err(self.err_at_current(format!(
+                "tipo de Contenido inválido en NODO: '{}' (esperado Texto, Residuo, Modulo o Vacio)",
+                other
+            ))),
+        }
+    }
+
+    fn parse_nodo(&mut self, start: Span) -> Result<Statement, ParseError> {
+        self.expect_keyword("NODO")?;
+        self.expect(&Token::Colon)?;
+        let id = self.parse_nodo_string_or_ident()?;
+        let mut node = NavNode::new(id);
+
+        loop {
+            while self.check(&Token::Newline)
+                || self.check(&Token::Bar)
+                || matches!(self.peek_token(), Token::Comment(_))
+            {
+                self.advance();
+            }
+
+            if self.consume_optional(&Token::Semicolon) {
+                break;
+            }
+            if self.check_eof() || self.is_nodo_top_level_boundary() {
+                break;
+            }
+
+            let field = self.expect_identifier()?;
+            match field.to_lowercase().as_str() {
+                "padre" | "parent" => {
+                    if self.check(&Token::Colon) {
+                        self.advance();
+                        let val = self.parse_nodo_string_or_ident()?;
+                        if !val.trim().is_empty() {
+                            node.padre = Some(val);
+                        }
+                    } else {
+                        self.expect(&Token::OpenBracket)?;
+                        let val = self.parse_nodo_string_or_ident()?;
+                        self.expect(&Token::CloseBracket)?;
+                        if !val.trim().is_empty() {
+                            node.padre = Some(val);
+                        }
+                    }
+                }
+                "posicion" | "posición" | "position" => {
+                    node.posicion = self.parse_nodo_position()?;
+                }
+                "icono" | "icon" => {
+                    if self.check(&Token::Colon) {
+                        self.advance();
+                        node.icono = Some(self.parse_nodo_string_or_ident()?);
+                    } else {
+                        self.expect(&Token::OpenBracket)?;
+                        node.icono = Some(self.parse_nodo_string_or_ident()?);
+                        self.expect(&Token::CloseBracket)?;
+                    }
+                }
+                "descripcion" | "descripción" | "description" => {
+                    if self.check(&Token::Colon) {
+                        self.advance();
+                        node.descripcion = Some(self.expect_string()?);
+                    } else {
+                        self.expect(&Token::OpenBracket)?;
+                        node.descripcion = Some(self.expect_string()?);
+                        self.expect(&Token::CloseBracket)?;
+                    }
+                }
+                "contenido" | "content" => {
+                    node.contenido = Some(self.parse_nodo_content()?);
+                }
+                "hijos" | "children" => {
+                    if self.check(&Token::Colon) {
+                        self.advance();
+                    }
+                    self.expect(&Token::OpenBracket)?;
+                    while !self.check(&Token::CloseBracket) && !self.check_eof() {
+                        let child_id = self.parse_nodo_string_or_ident()?;
+                        if !node.hijos.contains(&child_id) {
+                            node.hijos.push(child_id);
+                        }
+                        if !self.consume_optional(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::CloseBracket)?;
+                }
+                "editable" => {
+                    let raw = if self.check(&Token::Colon) {
+                        self.advance();
+                        self.parse_nodo_string_or_ident()?
+                    } else {
+                        self.expect(&Token::OpenBracket)?;
+                        let v = self.parse_nodo_string_or_ident()?;
+                        self.expect(&Token::CloseBracket)?;
+                        v
+                    };
+                    node.editable = match raw.to_lowercase().as_str() {
+                        "true" | "si" | "sí" | "1" => true,
+                        "false" | "no" | "0" => false,
+                        _ => {
+                            return Err(self.err_at_current(format!(
+                                "valor inválido para Editable en NODO: '{}' (esperado true o false)",
+                                raw
+                            )));
+                        }
+                    };
+                }
+                other => {
+                    return Err(self.err_at_current(format!(
+                        "campo desconocido en NODO '{}': '{}'",
+                        node.id, other
+                    )));
+                }
+            }
+        }
+
+        Ok(Spanned::new(StatementKind::Nodo(node), start))
+    }
+
     fn err_at_current(&self, msg: impl Into<String>) -> ParseError {
         ParseError::new(msg, self.current_span())
     }
@@ -3462,6 +3749,7 @@ fn is_v2_kind(kind: &StatementKind) -> bool {
             | StatementKind::Residue(_)
             | StatementKind::Weights(_)
             | StatementKind::UiSection(_)
+            | StatementKind::Nodo(_)
     )
 }
 

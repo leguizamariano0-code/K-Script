@@ -269,47 +269,49 @@ function getProtocolForApi(api: NetworkApiKind, url: string): string {
   }
 }
 
-function installPatchedProperty(
-  obj: Record<string, unknown>,
+function overrideGlobalProperty(
+  target: Record<string, unknown>,
   key: string,
-  replacement: unknown
-): (() => void) | null {
-  const ownDesc = Object.getOwnPropertyDescriptor(obj, key);
-  try {
-    if (ownDesc) {
-      if (ownDesc.configurable) {
-        Object.defineProperty(obj, key, {
-          value: replacement,
-          configurable: true,
-          writable: true,
-          enumerable: ownDesc.enumerable ?? true,
-        });
-        return () => {
-          Object.defineProperty(obj, key, ownDesc);
-        };
-      }
-      if (ownDesc.writable || typeof ownDesc.set === 'function') {
-        const prev = obj[key];
-        obj[key] = replacement;
-        return () => {
-          obj[key] = prev;
-        };
-      }
-      return null;
-    }
+  value: unknown,
+  restorers: Array<() => void>
+): boolean {
+  const hadOwn = Object.prototype.hasOwnProperty.call(target, key);
+  const descriptor = hadOwn ? Object.getOwnPropertyDescriptor(target, key) : undefined;
+  const origValue = target[key];
 
-    Object.defineProperty(obj, key, {
-      value: replacement,
-      configurable: true,
-      writable: true,
-      enumerable: true,
-    });
-    return () => {
-      delete obj[key];
-    };
+  try {
+    if (descriptor && descriptor.writable && !descriptor.get && !descriptor.set) {
+      target[key] = value;
+    } else if (!descriptor || descriptor.configurable) {
+      Object.defineProperty(target, key, {
+        value,
+        configurable: true,
+        writable: true,
+        enumerable: descriptor?.enumerable ?? true,
+      });
+    } else {
+      return false;
+    }
   } catch {
-    return null;
+    return false;
   }
+
+  restorers.push(() => {
+    try {
+      if (hadOwn && descriptor) {
+        if (descriptor.writable && !descriptor.get && !descriptor.set) {
+          target[key] = origValue;
+        } else if (descriptor.configurable) {
+          Object.defineProperty(target, key, descriptor);
+        }
+      } else {
+        delete target[key];
+      }
+    } catch {
+      // Ignorar errores si el host impide restaurar la propiedad
+    }
+  });
+  return true;
 }
 
 export function installTelemetryNetworkGuard(
@@ -356,7 +358,7 @@ export function installTelemetryNetworkGuard(
     );
   };
 
-  // 1. Interceptar fetch (usando defineProperty para compatibilidad con getter-only en Window)
+  // 1. Interceptar fetch
   if (typeof target.fetch === 'function') {
     const origFetch = target.fetch as typeof fetch;
     const guardedFetch: typeof fetch = async (input, init) => {
@@ -371,23 +373,20 @@ export function installTelemetryNetworkGuard(
       enforce('fetch', url, body, headers);
       return origFetch.call(target, input as RequestInfo, init);
     };
-    const restoreFetch = installPatchedProperty(target, 'fetch', guardedFetch);
-    if (restoreFetch) {
+    if (overrideGlobalProperty(target, 'fetch', guardedFetch, restorers)) {
       interceptedApis.push('fetch');
-      restorers.push(restoreFetch);
     }
   }
 
   // 2. Interceptar XMLHttpRequest
   if (typeof target.XMLHttpRequest === 'function') {
     const OrigXHR = target.XMLHttpRequest as typeof XMLHttpRequest;
-    const xhrProto = OrigXHR.prototype as unknown as Record<string, unknown>;
     const XHRMeta = new WeakMap<XMLHttpRequest, { url: string; headers: Record<string, string> }>();
     const origOpen = OrigXHR.prototype.open;
     const origSend = OrigXHR.prototype.send;
     const origSetHeader = OrigXHR.prototype.setRequestHeader;
 
-    const guardedOpen = function (
+    OrigXHR.prototype.open = function (
       this: XMLHttpRequest,
       method: string,
       url: string | URL,
@@ -401,7 +400,7 @@ export function installTelemetryNetworkGuard(
       origOpen.call(this, method, url as string, async ?? true, username, password);
     };
 
-    const guardedSetHeader = function (
+    OrigXHR.prototype.setRequestHeader = function (
       this: XMLHttpRequest,
       name: string,
       value: string
@@ -413,7 +412,7 @@ export function installTelemetryNetworkGuard(
       origSetHeader.call(this, name, value);
     };
 
-    const guardedSend = function (
+    OrigXHR.prototype.send = function (
       this: XMLHttpRequest,
       body?: Document | XMLHttpRequestBodyInit | null
     ): void {
@@ -424,17 +423,12 @@ export function installTelemetryNetworkGuard(
       origSend.call(this, body);
     };
 
-    const rOpen = installPatchedProperty(xhrProto, 'open', guardedOpen);
-    const rHeader = installPatchedProperty(xhrProto, 'setRequestHeader', guardedSetHeader);
-    const rSend = installPatchedProperty(xhrProto, 'send', guardedSend);
-    if (rOpen || rHeader || rSend) {
-      interceptedApis.push('XMLHttpRequest');
-      restorers.push(() => {
-        rSend?.();
-        rHeader?.();
-        rOpen?.();
-      });
-    }
+    interceptedApis.push('XMLHttpRequest');
+    restorers.push(() => {
+      OrigXHR.prototype.open = origOpen;
+      OrigXHR.prototype.send = origSend;
+      OrigXHR.prototype.setRequestHeader = origSetHeader;
+    });
   }
 
   // 3. Interceptar WebSocket
@@ -455,10 +449,8 @@ export function installTelemetryNetworkGuard(
         super.send(data);
       }
     }
-    const restoreWS = installPatchedProperty(target, 'WebSocket', GuardedWebSocket);
-    if (restoreWS) {
+    if (overrideGlobalProperty(target, 'WebSocket', GuardedWebSocket, restorers)) {
       interceptedApis.push('WebSocket');
-      restorers.push(restoreWS);
     }
   }
 
@@ -466,15 +458,29 @@ export function installTelemetryNetworkGuard(
   const nav = target.navigator as Record<string, unknown> | undefined;
   if (nav && typeof nav.sendBeacon === 'function') {
     const origSendBeacon = nav.sendBeacon as (url: string | URL, data?: BodyInit | null) => boolean;
+    const descriptor = Object.getOwnPropertyDescriptor(nav, 'sendBeacon');
     const guardedSendBeacon = (url: string | URL, data?: BodyInit | null): boolean => {
       const urlStr = typeof url === 'string' ? url : url.toString();
       enforce('navigator.sendBeacon', urlStr, data);
       return origSendBeacon.call(nav, url, data);
     };
-    const restoreBeacon = installPatchedProperty(nav, 'sendBeacon', guardedSendBeacon);
-    if (restoreBeacon) {
+
+    try {
+      Object.defineProperty(nav, 'sendBeacon', {
+        value: guardedSendBeacon,
+        configurable: true,
+        writable: true,
+      });
       interceptedApis.push('navigator.sendBeacon');
-      restorers.push(restoreBeacon);
+      restorers.push(() => {
+        if (descriptor) {
+          Object.defineProperty(nav, 'sendBeacon', descriptor);
+        } else {
+          nav.sendBeacon = origSendBeacon;
+        }
+      });
+    } catch {
+      // Navigator read-only en ciertos entornos; no bloquear la carga de la app
     }
   }
 
@@ -494,10 +500,8 @@ export function installTelemetryNetworkGuard(
       return new OrigWT(url, opts);
     };
     GuardedWebTransport.prototype = OrigWT.prototype;
-    const restoreWT = installPatchedProperty(target, 'WebTransport', GuardedWebTransport);
-    if (restoreWT) {
+    if (overrideGlobalProperty(target, 'WebTransport', GuardedWebTransport, restorers)) {
       interceptedApis.push('WebTransport');
-      restorers.push(restoreWT);
     }
   }
 
@@ -511,17 +515,15 @@ export function installTelemetryNetworkGuard(
         super(url, eventSourceInitDict);
       }
     }
-    const restoreES = installPatchedProperty(target, 'EventSource', GuardedEventSource);
-    if (restoreES) {
+    if (overrideGlobalProperty(target, 'EventSource', GuardedEventSource, restorers)) {
       interceptedApis.push('EventSource');
-      restorers.push(restoreES);
     }
   }
 
   return {
     interceptedApis,
     restore: () => {
-      for (const fn of restorers.reverse()) {
+      for (const fn of [...restorers].reverse()) {
         try {
           fn();
         } catch {

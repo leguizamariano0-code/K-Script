@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const eval_koko: (a: number, b: number) => [number, number];
+export const eval_koko_with_pk: (a: number, b: number, c: number, d: number) => [number, number];
 export const korivm_version: () => [number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;

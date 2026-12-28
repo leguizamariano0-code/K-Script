@@ -1,6 +1,6 @@
-// Módulo `lexerV2`: convierte texto K-Script / .koko v3.0 en tokens con spans.
+// Módulo `lexerV2`: convierte texto K-Script / .koko v2.0 en tokens con spans.
 // Port directo de `korivm/src/kscript/lexer.rs` a TypeScript estricto.
-// Alineado con `src/kscript/ast.ts`, `uiAst.ts` y `parserV2.ts`. Sin dependencias externas.
+// Alineado con `src/kscript/ast.ts` (v2.0). Sin dependencias externas.
 
 import type { Span } from './ast';
 
@@ -49,7 +49,7 @@ export type Token =
   | { type: 'glyphVertical' }
   | { type: 'glyphHorizontal' }
   | { type: 'glyphMap' }
-  // Glifos UI / Ayni (Rosa de los Vientos + Aire + Ventana)
+  // Rosa de los Vientos y Aire (UI / K-CSS Fase A)
   | { type: 'windRoseNorth' }
   | { type: 'windRoseNorthSub' }
   | { type: 'windRoseWest' }
@@ -57,8 +57,8 @@ export type Token =
   | { type: 'windRoseCenter' }
   | { type: 'windRoseEast' }
   | { type: 'windRoseSouth' }
-  | { type: 'windowSquare' }
   | { type: 'airDash'; count: number }
+  | { type: 'windowSquare' }
   // Control
   | { type: 'comment'; value: string }
   | { type: 'newline' }
@@ -152,10 +152,10 @@ export function tokenKindName(t: Token): string {
       return "'[|>]'";
     case 'windRoseSouth':
       return "'[v]'";
+    case 'airDash':
+      return "aire ('-'/'--'/'---')";
     case 'windowSquare':
       return "'▢'";
-    case 'airDash':
-      return "'-'";
     case 'comment':
       return 'comentario';
     case 'newline':
@@ -190,6 +190,7 @@ export class Lexer {
   private pos: number = 0;
   private line: number = 1;
   private col: number = 1;
+  private inUiContext: boolean = false;
 
   constructor(input: string) {
     // Array.from maneja correctamente code points Unicode (emojis incluidos)
@@ -206,13 +207,6 @@ export class Lexer {
     return this.chars[this.pos + offset];
   }
 
-  private matchesSequence(seq: string[]): boolean {
-    for (let i = 0; i < seq.length; i++) {
-      if (this.chars[this.pos + i] !== seq[i]) return false;
-    }
-    return true;
-  }
-
   private advance(): string | undefined {
     const c = this.chars[this.pos];
     if (c === undefined) return undefined;
@@ -224,12 +218,6 @@ export class Lexer {
       this.col++;
     }
     return c;
-  }
-
-  private advanceBy(count: number): void {
-    for (let i = 0; i < count; i++) {
-      this.advance();
-    }
   }
 
   private currentSpan(startLine: number, startCol: number, startOffset: number): Span {
@@ -249,30 +237,13 @@ export class Lexer {
 
   tokenize(): SpannedToken[] {
     const tokens: SpannedToken[] = [];
-    let atLineStart = true;
-    let inUiSection = false;
-    let inUiAirLine = false;
-
-    const pushToken = (token: Token, span: Span): void => {
-      tokens.push({ token, span });
-    };
-
-    const isModifierColonPrefix = (): boolean => {
-      const len = tokens.length;
-      return (
-        len >= 2 &&
-        tokens[len - 1].token.type === 'colon' &&
-        tokens[len - 2].token.type === 'modifier'
-      );
-    };
-
     while (true) {
       this.skipWhitespaceNonNewline();
       if (this.pos >= this.chars.length) {
-        pushToken(
-          { type: 'eof' },
-          { line: this.line, col: this.col, offset: this.pos, len: 0 }
-        );
+        tokens.push({
+          token: { type: 'eof' },
+          span: { line: this.line, col: this.col, offset: this.pos, len: 0 },
+        });
         return tokens;
       }
 
@@ -282,9 +253,7 @@ export class Lexer {
       if (c === '\n') {
         const [l, col, off] = [this.line, this.col, this.pos];
         this.advance();
-        pushToken({ type: 'newline' }, this.currentSpan(l, col, off));
-        atLineStart = true;
-        inUiAirLine = false;
+        tokens.push({ token: { type: 'newline' }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -295,54 +264,7 @@ export class Lexer {
         while (this.peek() !== undefined && this.peek() !== '\n') {
           comment += this.advance();
         }
-        pushToken({ type: 'comment', value: comment }, this.currentSpan(l, col, off));
-        continue;
-      }
-
-      // Glifos UI de Rosa de los Vientos: [^], [^S], [<|], [<|T], [□], [|>], [v]
-      if (c === '[') {
-        const [l, col, off] = [this.line, this.col, this.pos];
-        let windRoseTok: Token | null = null;
-        let windRoseLen = 0;
-
-        if (this.matchesSequence(['[', '^', 'S', ']'])) {
-          windRoseTok = { type: 'windRoseNorthSub' };
-          windRoseLen = 4;
-        } else if (this.matchesSequence(['[', '^', ']'])) {
-          windRoseTok = { type: 'windRoseNorth' };
-          windRoseLen = 3;
-        } else if (this.matchesSequence(['[', '<', '|', 'T', ']'])) {
-          windRoseTok = { type: 'windRoseWestTotal' };
-          windRoseLen = 5;
-        } else if (this.matchesSequence(['[', '<', '|', ']'])) {
-          windRoseTok = { type: 'windRoseWest' };
-          windRoseLen = 4;
-        } else if (this.matchesSequence(['[', '□', ']'])) {
-          windRoseTok = { type: 'windRoseCenter' };
-          windRoseLen = 3;
-        } else if (this.matchesSequence(['[', '|', '>', ']'])) {
-          windRoseTok = { type: 'windRoseEast' };
-          windRoseLen = 4;
-        } else if (this.matchesSequence(['[', 'v', ']'])) {
-          windRoseTok = { type: 'windRoseSouth' };
-          windRoseLen = 3;
-        }
-
-        if (windRoseTok) {
-          this.advanceBy(windRoseLen);
-          pushToken(windRoseTok, this.currentSpan(l, col, off));
-          atLineStart = false;
-          inUiAirLine = true;
-          continue;
-        }
-      }
-
-      // Control de ventana UI: ▢
-      if (c === '▢') {
-        const [l, col, off] = [this.line, this.col, this.pos];
-        this.advance();
-        pushToken({ type: 'windowSquare' }, this.currentSpan(l, col, off));
-        atLineStart = false;
+        tokens.push({ token: { type: 'comment', value: comment }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -353,18 +275,12 @@ export class Lexer {
         const next = this.peek();
         if (next === '|') {
           this.advance();
-          pushToken({ type: 'glyphVertical' }, this.currentSpan(l, col, off));
+          tokens.push({ token: { type: 'glyphVertical' }, span: this.currentSpan(l, col, off) });
         } else if (next === '-') {
           this.advance();
-          pushToken({ type: 'glyphHorizontal' }, this.currentSpan(l, col, off));
+          tokens.push({ token: { type: 'glyphHorizontal' }, span: this.currentSpan(l, col, off) });
         } else {
           throw this.makeError("se esperaba '|' o '-' después de '•'", l, col, off);
-        }
-        if (atLineStart) {
-          if (inUiSection) {
-            inUiAirLine = true;
-          }
-          atLineStart = false;
         }
         continue;
       }
@@ -377,13 +293,7 @@ export class Lexer {
         if (this.peek() === '\uFE0F') {
           this.advance();
         }
-        pushToken({ type: 'glyphMap' }, this.currentSpan(l, col, off));
-        if (atLineStart) {
-          if (inUiSection) {
-            inUiAirLine = true;
-          }
-          atLineStart = false;
-        }
+        tokens.push({ token: { type: 'glyphMap' }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -395,12 +305,7 @@ export class Lexer {
         if (name === '') {
           throw this.makeError("se esperaba identificador después de '@'", l, col, off);
         }
-        pushToken({ type: 'reference', value: name }, this.currentSpan(l, col, off));
-        if (atLineStart) {
-          inUiSection = false;
-          inUiAirLine = false;
-          atLineStart = false;
-        }
+        tokens.push({ token: { type: 'reference', value: name }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -412,12 +317,7 @@ export class Lexer {
         if (name === '') {
           throw this.makeError("se esperaba identificador después de '?'", l, col, off);
         }
-        pushToken({ type: 'conditional', value: name }, this.currentSpan(l, col, off));
-        if (atLineStart) {
-          inUiSection = false;
-          inUiAirLine = false;
-          atLineStart = false;
-        }
+        tokens.push({ token: { type: 'conditional', value: name }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -429,13 +329,7 @@ export class Lexer {
         if (name === '') {
           throw this.makeError("se esperaba identificador después de '~'", l, col, off);
         }
-        pushToken({ type: 'modifier', value: name }, this.currentSpan(l, col, off));
-        if (atLineStart) {
-          if (inUiSection) {
-            inUiAirLine = true;
-          }
-          atLineStart = false;
-        }
+        tokens.push({ token: { type: 'modifier', value: name }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -443,44 +337,18 @@ export class Lexer {
       if (c === '"' || c === "'") {
         const [l, col, off] = [this.line, this.col, this.pos];
         const s = this.readString(c);
-        pushToken({ type: 'string', value: s }, this.currentSpan(l, col, off));
-        if (atLineStart) {
-          inUiSection = false;
-          inUiAirLine = false;
-          atLineStart = false;
-        }
+        tokens.push({ token: { type: 'string', value: s }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
-      // Guiones en contexto UI (`-`, `--`, `---`) y flecha `->`
-      if (c === '-' && this.peekAt(1) === '>') {
+      // Glifos de Rosa de los Vientos (antes de '[' y de operadores)
+      if (c === '[') {
         const [l, col, off] = [this.line, this.col, this.pos];
-        this.advance();
-        this.advance();
-        pushToken({ type: 'arrow' }, this.currentSpan(l, col, off));
-        atLineStart = false;
-        continue;
-      }
-
-      if (c === '-' && inUiAirLine) {
-        const next = this.peekAt(1);
-        const allowAirDash =
-          next === '-' ||
-          next === undefined ||
-          !isDigit(next) ||
-          !isModifierColonPrefix();
-        if (allowAirDash) {
-          const [l, col, off] = [this.line, this.col, this.pos];
-          let dashCount = 0;
-          while (this.peek() === '-' && this.peekAt(1) !== '>') {
-            this.advance();
-            dashCount++;
-          }
-          if (dashCount > 0) {
-            pushToken({ type: 'airDash', count: dashCount }, this.currentSpan(l, col, off));
-            atLineStart = false;
-            continue;
-          }
+        const wrTok = this.tryLexWindRose();
+        if (wrTok) {
+          this.inUiContext = true;
+          tokens.push({ token: wrTok, span: this.currentSpan(l, col, off) });
+          continue;
         }
       }
 
@@ -488,12 +356,7 @@ export class Lexer {
       if (isDigit(c) || (c === '-' && this.peekAt(1) !== undefined && isDigit(this.peekAt(1)!))) {
         const [l, col, off] = [this.line, this.col, this.pos];
         const tok = this.readNumber();
-        pushToken(tok, this.currentSpan(l, col, off));
-        if (atLineStart) {
-          inUiSection = false;
-          inUiAirLine = false;
-          atLineStart = false;
-        }
+        tokens.push({ token: tok, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -501,24 +364,7 @@ export class Lexer {
       if (isAlpha(c) || c === '_') {
         const [l, col, off] = [this.line, this.col, this.pos];
         const name = this.readIdentifierBody();
-        pushToken({ type: 'identifier', value: name }, this.currentSpan(l, col, off));
-        if (atLineStart) {
-          let lookahead = 0;
-          while (
-            this.peekAt(lookahead) === ' ' ||
-            this.peekAt(lookahead) === '\t'
-          ) {
-            lookahead++;
-          }
-          if (name.toUpperCase() === 'UI' && this.peekAt(lookahead) === ':') {
-            inUiSection = true;
-            inUiAirLine = true;
-          } else {
-            inUiSection = false;
-            inUiAirLine = false;
-          }
-          atLineStart = false;
-        }
+        tokens.push({ token: { type: 'identifier', value: name }, span: this.currentSpan(l, col, off) });
         continue;
       }
 
@@ -539,9 +385,32 @@ export class Lexer {
       if (matched2 && tok2) {
         this.advance();
         this.advance();
-        pushToken(tok2, this.currentSpan(l, col, off));
-        atLineStart = false;
+        tokens.push({ token: tok2, span: this.currentSpan(l, col, off) });
         continue;
+      }
+
+      // Guiones de aire (`-`, `--`, `---`) en contexto UI o múltiples (`--`, `---`)
+      if (c === '-' && (this.inUiContext || this.peekAt(1) === '-')) {
+        let count = 0;
+        while (this.peek() === '-' && count < 3) {
+          this.advance();
+          count++;
+        }
+        tokens.push({ token: { type: 'airDash', count }, span: this.currentSpan(l, col, off) });
+        continue;
+      }
+
+      // Actualizar estado UI al ver ':' después de identificador de sección
+      if (c === ':') {
+        const prev = tokens[tokens.length - 1]?.token;
+        if (prev && prev.type === 'identifier') {
+          const upper = prev.value.toUpperCase();
+          if (upper === 'UI' || upper === 'CONTEXTO') {
+            this.inUiContext = true;
+          } else if (isNonUiTopKeyword(upper)) {
+            this.inUiContext = false;
+          }
+        }
       }
 
       // Operadores y puntuación de 1 carácter
@@ -598,16 +467,58 @@ export class Lexer {
         case '/':
           tok1 = { type: 'slash' };
           break;
+        case '\u25A2':
+          tok1 = { type: 'windowSquare' };
+          break;
         default:
           throw this.makeError(`carácter inesperado '${c}'`, l, col, off);
       }
       this.advance();
-      pushToken(tok1, this.currentSpan(l, col, off));
-      atLineStart = false;
+      tokens.push({ token: tok1, span: this.currentSpan(l, col, off) });
     }
   }
 
   // ---- Helpers de lectura ----
+
+  private tryLexWindRose(): Token | null {
+    const c1 = this.peekAt(1);
+    const c2 = this.peekAt(2);
+    const c3 = this.peekAt(3);
+    const c4 = this.peekAt(4);
+
+    let len = 0;
+    let tok: Token | null = null;
+    if (c1 === '^' && c2 === ']') {
+      len = 3;
+      tok = { type: 'windRoseNorth' };
+    } else if (c1 === '^' && c2 === 'S' && c3 === ']') {
+      len = 4;
+      tok = { type: 'windRoseNorthSub' };
+    } else if (c1 === '<' && c2 === '|' && c3 === ']') {
+      len = 4;
+      tok = { type: 'windRoseWest' };
+    } else if (c1 === '<' && c2 === '|' && c3 === 'T' && c4 === ']') {
+      len = 5;
+      tok = { type: 'windRoseWestTotal' };
+    } else if (c1 === '□' && c2 === ']') {
+      len = 3;
+      tok = { type: 'windRoseCenter' };
+    } else if (c1 === '|' && c2 === '>' && c3 === ']') {
+      len = 4;
+      tok = { type: 'windRoseEast' };
+    } else if (c1 === 'v' && c2 === ']') {
+      len = 3;
+      tok = { type: 'windRoseSouth' };
+    }
+
+    if (tok && len > 0) {
+      for (let i = 0; i < len; i++) {
+        this.advance();
+      }
+      return tok;
+    }
+    return null;
+  }
 
   private skipWhitespaceNonNewline(): void {
     while (this.peek() !== undefined) {
@@ -687,12 +598,7 @@ export class Lexer {
       if (isDigit(c)) {
         s += c;
         this.advance();
-      } else if (
-        c === '.' &&
-        !hasDot &&
-        this.peekAt(1) !== undefined &&
-        isDigit(this.peekAt(1)!)
-      ) {
+      } else if (c === '.' && !hasDot) {
         if (s === '' || s === '-') break;
         hasDot = true;
         s += c;
@@ -739,6 +645,44 @@ function isAlpha(c: string): boolean {
 
 function isAlnum(c: string): boolean {
   return isDigit(c) || isAlpha(c);
+}
+
+const NON_UI_TOP_KEYWORDS = new Set([
+  'RIMA',
+  'VERSION',
+  'AUTOR',
+  'HASH',
+  'FIRMA',
+  'MANIFIESTO',
+  'INDICE',
+  'HISTORIAL',
+  'SEED',
+  'TELEMETRIA',
+  'RECURSOS',
+  'COMPOSICION',
+  'MODULOS',
+  'MODULO',
+  'CAPACIDADES',
+  'PUEDE_LLAMAR',
+  'NO_PUEDE_LLAMAR',
+  'LLAMAR',
+  'INVARIANT',
+  'FRECUENCIAS',
+  'TOPOLOGICOS',
+  'REFERENCIA',
+  'SNAPSHOT',
+  'CAUSAL',
+  'ORDEN',
+  'RESONANCIA',
+  'TRAYECTORIA',
+  'ARMONICOS',
+  'RESIDUO',
+  'NODO',
+  'PESOS',
+]);
+
+function isNonUiTopKeyword(upper: string): boolean {
+  return NON_UI_TOP_KEYWORDS.has(upper);
 }
 
 // ============================================================================

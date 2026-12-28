@@ -6,10 +6,11 @@
 use crate::kscript::ast::{
     decode_base64, CapaItem, DatoPermitido, FileVersion, FirmaBlock, HistorialBlock, IndexBlock,
     LayoutSection, Manifiesto, ModuleEntry, ModuloItem, Parametro, RecursosBlock, ReferenciaResult,
-    Seed, SeedChange, TelemetriaBlock, TelemetriaDestino, TelemetriaLogEntry,
+    ResiduoItem, Seed, SeedChange, TelemetriaBlock, TelemetriaDestino, TelemetriaLogEntry,
     TelemetriaWhitelistEntry, WeightsBlock,
 };
 use crate::kscript::evaluator::{CompressionStats, EvaluationResult, RuntimeCapabilities, Value};
+use crate::kscript::nav_ast::{KokoNavTree, NavContent, NavNode};
 use crate::kscript::ui_ast::{
     AirScale, KokoTheme, KokoUiSection, KokoUiTree, ResponsiveMutation, UiContent, UiContentItem,
     UiGlyphLayout, UiGlyphOrientation, UiModifier, UiReference, WindRoseLayout, WindRoseSlot,
@@ -119,6 +120,10 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         Some(tree) => ui_tree_to_json(tree),
         None => "null".to_string(),
     };
+    let nav_tree_json = match &res.nav_tree {
+        Some(tree) => nav_tree_to_json(tree),
+        None => "null".to_string(),
+    };
     let manifiesto_json = match &res.manifiesto {
         Some(m) => manifiesto_to_json(m),
         None => "null".to_string(),
@@ -148,6 +153,13 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         Some(url) => json_string(url),
         None => "null".to_string(),
     };
+    let residuo_caption_json = opt_json_string(&res.residuo_caption);
+    let residuo_items_json = res
+        .residuo_items
+        .iter()
+        .map(residuo_item_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
     let compression_stats_json = match &res.compression_stats {
         Some(cs) => compression_stats_to_json(cs),
         None => "null".to_string(),
@@ -195,13 +207,13 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
     format!(
         "{{\"ok\":true,\"rimaName\":{},\"version\":{},\"finalState\":[{}],\
 \"poincareNorm\":{},\"invariantsPreserved\":{},\"topology\":{},\
-\"weights\":{},\"layout\":[{}],\"uiTree\":{},\"manifiesto\":{},\
+\"weights\":{},\"layout\":[{}],\"uiTree\":{},\"nav_tree\":{},\"manifiesto\":{},\
 \"indice\":{},\"historial\":{},\
 \"recursos_declarados\":{},\"firma\":{},\"firmaVerificada\":{},\
 \"composicion\":[{}],\"modulos\":[{}],\"telemetria\":{},\"historial_telemetria\":[{}],\
 \"referencia\":{},\"referencias\":[{}],\
 \"snapshotCount\":{},\"canRollback\":{},\"residuo_renderizable\":{},\
-\"residuo_audio\":{},\"residuo_3d\":{},\"compressionStats\":{},\
+\"residuo_audio\":{},\"residuo_3d\":{},\"residuo_caption\":{},\"residuo_items\":[{}],\"compressionStats\":{},\
 \"lastValue\":{},\"history\":[{}]}}",
         json_string(name),
         json_string(version_str),
@@ -212,6 +224,7 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         weights_json,
         layout_json,
         ui_tree_json,
+        nav_tree_json,
         manifiesto_json,
         indice_json,
         historial_json,
@@ -229,6 +242,8 @@ fn result_to_json(name: &str, version: FileVersion, res: &EvaluationResult) -> S
         residuo_json,
         residuo_audio_json,
         residuo_3d_json,
+        residuo_caption_json,
+        residuo_items_json,
         compression_stats_json,
         last_value_json,
         history_json,
@@ -259,6 +274,16 @@ fn recursos_to_json(r: &RecursosBlock) -> String {
         opt_json_string(&r.memoria_max),
         opt_json_string(&r.gpu_max),
         opt_json_string(&r.cpu_max),
+    )
+}
+
+fn residuo_item_to_json(item: &ResiduoItem) -> String {
+    format!(
+        "{{\"tipo\":{},\"mime\":{},\"data_url\":{},\"caption\":{}}}",
+        opt_json_string(&item.tipo),
+        opt_json_string(&item.mime),
+        opt_json_string(&item.data_url),
+        opt_json_string(&item.caption),
     )
 }
 
@@ -307,7 +332,7 @@ fn module_entry_to_json(entry: &ModuleEntry) -> String {
     let allow = string_slice_to_json_items(&entry.puede_llamar);
     let deny = string_slice_to_json_items(&entry.no_puede_llamar);
     format!(
-        "{{\"name\":{},\"hash\":{},\"size_bytes\":{},\"deps\":[{}],\"capacidades\":[{}],\"puede_llamar\":[{}],\"no_puede_llamar\":[{}]}}",
+        "{{\"name\":{},\"hash\":{},\"size_bytes\":{},\"deps\":[{}],\"capacidades\":[{}],\"puede_llamar\":[{}],\"no_puede_llamar\":[{}],\"descripcion\":{}}}",
         json_string(&entry.name),
         json_string(&entry.hash),
         entry.size_bytes,
@@ -315,6 +340,7 @@ fn module_entry_to_json(entry: &ModuleEntry) -> String {
         caps,
         allow,
         deny,
+        opt_json_string(&entry.descripcion),
     )
 }
 
@@ -350,7 +376,7 @@ fn seed_to_json(s: &Seed) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"id\":{},\"target\":{},\"before_root\":{},\"after_root\":{},\"changes\":[{}],\"firma\":{},\"changelog\":{}}}",
+        "{{\"id\":{},\"target\":{},\"before_root\":{},\"after_root\":{},\"changes\":[{}],\"firma\":{},\"changelog\":{},\"resumen\":{}}}",
         opt_json_string(&s.id),
         json_string(&s.target),
         json_string(&s.before_root),
@@ -358,6 +384,7 @@ fn seed_to_json(s: &Seed) -> String {
         changes,
         firma_json,
         json_string(&s.changelog),
+        opt_json_string(&s.resumen),
     )
 }
 
@@ -387,7 +414,7 @@ fn modulo_item_to_json(m: &ModuloItem) -> String {
     let allow = string_slice_to_json_items(&m.puede_llamar);
     let deny = string_slice_to_json_items(&m.no_puede_llamar);
     format!(
-        "{{\"nombre\":{},\"tipo\":{},\"lazy\":{},\"sandbox\":{},\"z\":{},\"recurso\":{},\"modo\":{},\"activo\":{},\"estado\":{},\"hash\":{},\"capacidades\":[{}],\"puede_llamar\":[{}],\"no_puede_llamar\":[{}],\"restringido\":{}}}",
+        "{{\"nombre\":{},\"tipo\":{},\"lazy\":{},\"sandbox\":{},\"z\":{},\"recurso\":{},\"modo\":{},\"activo\":{},\"estado\":{},\"hash\":{},\"capacidades\":[{}],\"puede_llamar\":[{}],\"no_puede_llamar\":[{}],\"restringido\":{},\"descripcion\":{}}}",
         json_string(&m.nombre),
         json_string(&m.tipo),
         m.lazy,
@@ -402,6 +429,7 @@ fn modulo_item_to_json(m: &ModuloItem) -> String {
         allow,
         deny,
         m.restringido,
+        opt_json_string(&m.descripcion),
     )
 }
 
@@ -863,6 +891,55 @@ fn ui_tree_to_json(tree: &KokoUiTree) -> String {
     )
 }
 
+fn nav_content_to_json(content: &NavContent) -> String {
+    match content {
+        NavContent::Texto(v) => format!("{{\"kind\":\"Texto\",\"value\":{}}}", json_string(v)),
+        NavContent::Residuo(id) => format!("{{\"kind\":\"Residuo\",\"id\":{}}}", json_string(id)),
+        NavContent::Modulo(id) => format!("{{\"kind\":\"Modulo\",\"id\":{}}}", json_string(id)),
+        NavContent::Vacio => "{\"kind\":\"Vacio\"}".to_string(),
+    }
+}
+
+fn nav_node_to_json(node: &NavNode) -> String {
+    let contenido = match &node.contenido {
+        Some(c) => nav_content_to_json(c),
+        None => "null".to_string(),
+    };
+    let hijos = node
+        .hijos
+        .iter()
+        .map(|h| json_string(h))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"id\":{},\"padre\":{},\"posicion\":{{\"x\":{},\"y\":{},\"zoom\":{}}},\"icono\":{},\"descripcion\":{},\"contenido\":{},\"hijos\":[{}],\"editable\":{}}}",
+        json_string(&node.id),
+        opt_json_string(&node.padre),
+        json_number(&node.posicion.x),
+        json_number(&node.posicion.y),
+        json_number(&node.posicion.zoom),
+        opt_json_string(&node.icono),
+        opt_json_string(&node.descripcion),
+        contenido,
+        hijos,
+        node.editable
+    )
+}
+
+fn nav_tree_to_json(tree: &KokoNavTree) -> String {
+    let nodes = tree
+        .nodes
+        .iter()
+        .map(nav_node_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"nodes\":[{}],\"root_node\":{}}}",
+        nodes,
+        opt_json_string(&tree.root_node)
+    )
+}
+
 fn value_to_json(val: &Value) -> String {
     match val {
         Value::Null => "{\"kind\":\"Null\"}".to_string(),
@@ -1203,5 +1280,38 @@ MODULOS:
             json.contains("\"no_puede_llamar\":[\"huella_digital.scan\",\"transaccion.ejecutar\"]")
         );
         assert!(json.contains("\"restringido\":true"));
+    }
+
+    #[test]
+    fn test_wasm_eval_v31_ai_friendly_fields() {
+        let rep_src = include_str!("../../examples/ayni_reproductor.koko");
+        let rep_json = evaluate_koko_json(rep_src);
+        assert!(rep_json.contains("\"ok\":true"));
+        assert!(rep_json.contains(
+            "\"descripcion\":\"Reproductor de música con play/pause, carátula, barra de progreso, lista de canciones\""
+        ));
+
+        let img_src = include_str!("../../examples/hello_image.koko");
+        let img_json = evaluate_koko_json(img_src);
+        assert!(img_json.contains("\"ok\":true"));
+        assert!(img_json.contains("\"residuo_caption\":\"Fotografía de un atardecer en la playa\""));
+        assert!(img_json.contains("\"residuo_items\":[{\"tipo\":\"image\""));
+        assert!(img_json.contains("\"caption\":\"Fotografía de un atardecer en la playa\""));
+
+        let seeds_src = include_str!("../../examples/seeds_test.koko");
+        let seeds_json = evaluate_koko_json(seeds_src);
+        assert!(seeds_json.contains("\"ok\":true"));
+        assert!(seeds_json.contains("\"resumen\":\"Agrega botón de descarga al reproductor\""));
+    }
+
+    #[test]
+    fn test_wasm_eval_nav_tree_fractal_history() {
+        let src = include_str!("../../examples/fractal_history.koko");
+        let json = evaluate_koko_json(src);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"nav_tree\":{\"nodes\":["));
+        assert!(json.contains("\"root_node\":\"Historia_Buenos_Aires\""));
+        assert!(json.contains("\"id\":\"Primera_Invasion\""));
+        assert!(json.contains("\"kind\":\"Residuo\",\"id\":\"mapa_primera_invasion\""));
     }
 }

@@ -14,6 +14,7 @@ import type { TelemetriaBlock, TelemetriaLogEntry } from '../../kscript/ast';
 import {
   applyStudioTelemetryConsent,
   getRecentTelemetryTraffic,
+  getStudioTelemetrySnapshot,
   probeTelemetryRequestThroughGuard,
   revokeAllStudioTelemetryPermissions,
   subscribeTelemetrySession,
@@ -37,6 +38,7 @@ export interface TelemetryConsentModalProps {
 }
 
 export interface AyniTransparencyPanelProps {
+  rimaName?: string;
   onOpenConsentModal?: () => void;
   onRevokeAll?: () => void;
 }
@@ -268,13 +270,21 @@ export const TelemetryConsentModal: React.FC<TelemetryConsentModalProps> = ({
 };
 
 export const AyniTransparencyPanel: React.FC<AyniTransparencyPanelProps> = ({
+  rimaName,
   onOpenConsentModal,
   onRevokeAll,
 }) => {
-  const [snapshot, setSnapshot] = useState<StudioTelemetrySessionSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<StudioTelemetrySessionSnapshot | null>(() =>
+    getStudioTelemetrySnapshot()
+  );
   const [nowTs, setNowTs] = useState<number>(() => Date.now());
   const [probeApi, setProbeApi] = useState<NetworkApiKind>('fetch');
   const [probeBusy, setProbeBusy] = useState(false);
+
+  useEffect(() => {
+    setProbeBusy(false);
+    setSnapshot(getStudioTelemetrySnapshot());
+  }, [rimaName]);
 
   useEffect(() => {
     const unsub = subscribeTelemetrySession((next) => {
@@ -305,7 +315,8 @@ export const AyniTransparencyPanel: React.FC<AyniTransparencyPanelProps> = ({
     return null;
   }
 
-  const telemetria = snapshot.telemetria;
+  const displayRimaName = rimaName || snapshot.rimaName;
+  const telemetria = snapshot.rimaName === displayRimaName ? snapshot.telemetria : undefined;
 
   const handleToggleSingleDato = (nombre: string) => {
     if (!telemetria) return;
@@ -389,7 +400,7 @@ export const AyniTransparencyPanel: React.FC<AyniTransparencyPanelProps> = ({
           </span>
         </div>
         <p className="mt-2.5 text-xs text-[#1D1D1B]/75 leading-relaxed">
-          Este archivo <span className="font-mono font-bold">{snapshot.rimaName}</span> no
+          Este archivo <span className="font-mono font-bold">{displayRimaName}</span> no
           declara bloque <span className="font-mono font-bold">TELEMETRIA:</span>. Toda llamada
           saliente por <span className="font-mono">fetch</span>,{' '}
           <span className="font-mono">XHR</span>, <span className="font-mono">WebSocket</span>,{' '}

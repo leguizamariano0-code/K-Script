@@ -12,6 +12,6 @@ TOPOLOGICOS: Nombre["Hello Image Capa 4"] | Genero[Medio_Real] | Paleta["#af9aca
 
 RESONANCIA: Vector[0.42, 0.18, 0.48, 0.22, 0.95, 0.15, 0.528, 0.08];
 
-RESIDUO: Tipo["image"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasCX6QAAAABJRU5ErkJggg=="];
+RESIDUO: Tipo["image"] | Caption["Fotografía de un atardecer en la playa"] | Imagen["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasCX6QAAAABJRU5ErkJggg=="];
 
 PESOS: Topologicos[0.25] | Causales[0.00] | Resonancia[0.55] | Interferencia[0.20];

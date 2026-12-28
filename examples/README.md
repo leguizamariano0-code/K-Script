@@ -38,6 +38,8 @@ Esta carpeta contiene la colección oficial de archivos `.koko` de referencia pa
 | `master_brand.koko` | Sistema de Diseño Maestro clásico (alias de compatibilidad para `child_app.koko`) | `MANIFIESTO (design-system)`, `TOPOLOGICOS` exportables | ~880 B |
 | `child_app.koko` | Aplicación hija que hereda selectivamente `Boton_Pastilla` desde `master_brand.koko` preservando su identidad local | `MANIFIESTO (app)`, `TOPOLOGICOS`, `REFERENCIA` (`Importar["Boton_Pastilla"]`) | ~702 B |
 | `integration_demo.koko` | Pipeline completo de 10 verbos K-Script v1.1 acoplado a invariantes constitucionales 8D | `INVARIANT`, `RESONANCIA`, Pipeline (`>>`) con 10 verbos | ~412 B |
+| `fractal_history.koko` | Árbol de navegación fractal (**v3.2**) sobre la historia de Buenos Aires con jerarquía de 4 nodos e imagen embebida | `MANIFIESTO`, `RESIDUO (image/png)`, `NODO` (`Posicion`, `Icono`, `Descripcion`, `Contenido`, `Editable`) | ~2.0 KB |
+| `fractal_history_rich.koko` | Ejemplo completo de **Navegación Fractal v3.2** con 6 nodos (raíz + 5 descendientes), texto de 3 párrafos, imagen PNG y audio WAV de 2 s | `MANIFIESTO`, `RESIDUO` (PNG + WAV), `NODO` (`Editable: true/false`, `Texto`, `Residuo`) | ~46 KB |
 
 ---
 
@@ -53,5 +55,14 @@ npm run test:ts
 ```
 El test dedicado `tests/kscript_v2_examples_gallery_test.ts` verifica que todos los archivos de `examples/` coincidan con `public/examples/`, se parseen sin errores y pasen tanto la evaluación de TypeScript (`kScriptV2`) como la del puente WASM (`evaluateKokoWasmWithMeta`).
 
-### 3. Referencia Formal
+### 3. Codecs Multimedia Soportados (Magic Bytes + MIME)
+El campo `Formato` de `MANIFIESTO` y el validador de Magic Bytes en Rust/TypeScript soportan tanto codecs clásicos como modernos:
+
+| Categoría | Formatos (`Formato`) | MIME Types | Magic Bytes clave |
+| :--- | :--- | :--- | :--- |
+| **Imagen** | `avif`, `webp`, `png`, `jpeg`/`jpg`, `gif`, `bmp`, `svg` | `image/avif`, `image/webp`, `image/png`, `image/jpeg`, `image/gif`, `image/bmp`, `image/svg+xml` | AVIF: `00 00 00 1C 66 74 79 70 61 76 69 66` · WebP: `RIFF....WEBP` |
+| **Audio** | `opus`, `aac`, `wav`, `ogg`, `mp3` | `audio/opus`, `audio/aac`, `audio/wav`, `audio/ogg`, `audio/mpeg` | Opus: `4F 67 67 53 00 02` · AAC: `FF F1` / `FF F9` |
+| **3D** | `glb`, `gltf`, `obj` | `model/gltf-binary`, `model/gltf+json`, `model/obj` | GLB: `67 6C 54 46` (`glTF`) |
+
+### 4. Referencia Formal
 Consultá [`/docs/SPEC_v3.0.md`](../docs/SPEC_v3.0.md) para la gramática EBNF completa, tabla de Magic Bytes, compresión transparente `gzip+base64`, firma post-cuántica ML-DSA-44 y reglas de extensibilidad.

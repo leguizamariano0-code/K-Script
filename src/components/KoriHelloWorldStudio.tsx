@@ -38,7 +38,9 @@ import {
   Palette,
   FolderOpen,
   Archive,
-  Radio
+  Radio,
+  Accessibility,
+  Network
 } from 'lucide-react';
 import { simular_estado_sensorial } from '../lib/lyapunov';
 import {
@@ -77,6 +79,8 @@ import {
 } from '../kscript/indexV2';
 import type {
   CapaItem,
+  HistorialBlock,
+  IndexBlock,
   ModuloItem,
   FirmaBlock,
   LayoutSection,
@@ -87,6 +91,8 @@ import type {
   TelemetriaLogEntry,
   Vector8,
 } from '../kscript/ast';
+import type { KokoUiTree, KokoTheme } from '../kscript/uiAst';
+import type { KokoNavTree, NavNode } from '../kscript/navAst';
 import Koko3DViewport, { compute3D8DTelemetry } from './Koko3DViewport';
 import KokoModuleContainer from './KokoModuleContainer';
 import {
@@ -94,6 +100,24 @@ import {
   TelemetryConsentModal,
   type TelemetryConsentDecision,
 } from './ayni/AyniTransparencyPanel';
+import { AyniAccessibilityProvider } from './ayni/AyniAccessibilityContext';
+import { AyniRenderer } from './ayni/AyniRenderer';
+import { AyniContentRenderer } from './ayni/AyniContentRenderer';
+import { AyniHistorialPanel } from './ayni/AyniHistorialPanel';
+import { AyniFractalNav } from './ayni/AyniFractalNav';
+import {
+  AyniNodeContentPanel,
+  resolveResiduoForNavNode,
+} from './ayni/AyniNodeContentPanel';
+import {
+  AyniNodeEditor,
+  canEditNavNode,
+  updateNavNodeInTree,
+} from './ayni/AyniNodeEditor';
+import {
+  exportEditedNavFilename,
+  serializeNavTreeIntoKokoSource,
+} from '../kscript/navSerializer';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
   consumePendingLaunchedFile,
@@ -584,6 +608,17 @@ export default function KoriHelloWorldStudio() {
   const [activeManifiesto, setActiveManifiesto] = useState<Manifiesto | undefined>(undefined);
   const [activeComposicion, setActiveComposicion] = useState<CapaItem[] | null>(null);
   const [activeModulos, setActiveModulos] = useState<ModuloItem[] | null>(null);
+  const [activeIndice, setActiveIndice] = useState<IndexBlock | null>(null);
+  const [activeHistorial, setActiveHistorial] = useState<HistorialBlock | null>(null);
+  const [activeUiTree, setActiveUiTree] = useState<KokoUiTree | null>(null);
+  const [activeNavTree, setActiveNavTree] = useState<KokoNavTree | null>(null);
+  const [activeNavSource, setActiveNavSource] = useState<string | null>(null);
+  const [treeMode, setTreeMode] = useState(false);
+  const [selectedNavNode, setSelectedNavNode] = useState<NavNode | null>(null);
+  const [editingNavNodeId, setEditingNavNodeId] = useState<string | null>(null);
+  const [isNavTreeDirty, setIsNavTreeDirty] = useState(false);
+  const [activeResiduoCaption, setActiveResiduoCaption] = useState<string | null>(null);
+  const [accessibleMode, setAccessibleMode] = useState(false);
   const [activeTopology, setActiveTopology] = useState<Map<string, Parametro> | null>(null);
   const [activeReferencia, setActiveReferencia] = useState<ReferenciaResult | null>(null);
   const [canRollback, setCanRollback] = useState(false);
@@ -845,6 +880,20 @@ export default function KoriHelloWorldStudio() {
       setActiveLayout(result.evaluation.layout);
       setActiveManifestName(result.rimaName);
       setActiveManifiesto(result.evaluation.manifiesto);
+      setActiveIndice(result.evaluation.indice ?? null);
+      setActiveHistorial(result.evaluation.historial ?? null);
+      setActiveUiTree(result.evaluation.uiTree ?? null);
+      const nextNavTree = result.evaluation.nav_tree ?? null;
+      setActiveNavTree(nextNavTree);
+      setActiveNavSource(nextNavTree ? content : null);
+      setTreeMode(Boolean(nextNavTree && nextNavTree.nodes.length > 0));
+      setSelectedNavNode(null);
+      setEditingNavNodeId(null);
+      setIsNavTreeDirty(false);
+      const captionFromItems = result.evaluation.residuo_items?.find((i) => i.caption?.trim())?.caption;
+      setActiveResiduoCaption(
+        result.evaluation.residuo_caption?.trim() || captionFromItems?.trim() || null
+      );
 
       const importedTopology =
         result.evaluation.topology && result.evaluation.topology.size > 0
@@ -2172,6 +2221,16 @@ export default function KoriHelloWorldStudio() {
     setActiveManifiesto(undefined);
     setActiveComposicion(null);
     setActiveModulos(null);
+    setActiveIndice(null);
+    setActiveHistorial(null);
+    setActiveUiTree(null);
+    setActiveNavTree(null);
+    setActiveNavSource(null);
+    setTreeMode(false);
+    setSelectedNavNode(null);
+    setEditingNavNodeId(null);
+    setIsNavTreeDirty(false);
+    setActiveResiduoCaption(null);
     setActiveTopology(null);
     setActiveReferencia(null);
     setCanRollback(false);
@@ -2246,6 +2305,13 @@ export default function KoriHelloWorldStudio() {
       setActiveManifestName(result.rimaName);
       setActiveManifiesto(result.evaluation.manifiesto);
       setActiveLayout(result.evaluation.layout);
+      setActiveIndice(result.evaluation.indice ?? null);
+      setActiveHistorial(result.evaluation.historial ?? null);
+      setActiveUiTree(result.evaluation.uiTree ?? null);
+      setActiveNavTree(result.evaluation.nav_tree ?? null);
+      setTreeMode(Boolean(result.evaluation.nav_tree && result.evaluation.nav_tree.nodes.length > 0));
+      setSelectedNavNode(null);
+      setActiveResiduoCaption(null);
       setActiveModulos(null);
       setActiveTopology(null);
       setActiveReferencia(null);
@@ -2278,6 +2344,7 @@ export default function KoriHelloWorldStudio() {
       setInjectedResiduoLine(null);
       setImportError(null);
       setKokoCode(src);
+      setOpenedFileBanner(null);
       syncStudioTelemetry(
         result.rimaName,
         result.evaluation.telemetria,
@@ -2298,6 +2365,98 @@ export default function KoriHelloWorldStudio() {
   const handleActivateModule = useCallback((idx: number) => {
     setModuleActiveMap((prev) => ({ ...prev, [idx]: true }));
   }, []);
+
+  const handleActivateModuleById = useCallback(
+    (moduleId: string) => {
+      if (!activeModulos) return;
+      const idx = activeModulos.findIndex(
+        (m) => m.nombre.toLowerCase() === moduleId.toLowerCase()
+      );
+      if (idx >= 0) {
+        setModuleActiveMap((prev) => ({ ...prev, [idx]: true }));
+        setTreeMode(false);
+      }
+    },
+    [activeModulos]
+  );
+
+  const handleNavNodeClick = useCallback(
+    (nodeId: string) => {
+      if (!activeNavTree) return;
+      const node = activeNavTree.nodes.find((n) => n.id === nodeId);
+      if (!node) return;
+      setSelectedNavNode(node);
+
+      if (node.contenido?.kind === 'Modulo') {
+        handleActivateModuleById(node.contenido.id);
+      } else if (node.contenido?.kind === 'Residuo') {
+        const resolved = resolveResiduoForNavNode(node, {
+          image: residuoImageUrl,
+          audio: residuoAudioUrl,
+          model3d: residuo3dUrl,
+          caption: activeResiduoCaption,
+        });
+        if (resolved) {
+          if (resolved.kind === '3d') {
+            setResiduo3dUrl(resolved.url);
+          } else if (resolved.kind === 'audio') {
+            setResiduoAudioUrl(resolved.url);
+          } else {
+            setResiduoImageUrl(resolved.url);
+          }
+          if (resolved.caption) setActiveResiduoCaption(resolved.caption);
+        }
+      }
+    },
+    [
+      activeNavTree,
+      handleActivateModuleById,
+      residuoImageUrl,
+      residuoAudioUrl,
+      residuo3dUrl,
+      activeResiduoCaption,
+    ]
+  );
+
+  const handleNavNodeDoubleClick = useCallback(
+    (nodeId: string) => {
+      if (!activeNavTree) return;
+      const node = activeNavTree.nodes.find((n) => n.id === nodeId);
+      if (canEditNavNode(node)) {
+        setSelectedNavNode(node!);
+        setEditingNavNodeId(node!.id);
+      }
+    },
+    [activeNavTree]
+  );
+
+  const handleSaveEditedNavNode = useCallback(
+    (updatedNode: NavNode) => {
+      setActiveNavTree((prev) => (prev ? updateNavNodeInTree(prev, updatedNode) : prev));
+      setSelectedNavNode(updatedNode);
+      setEditingNavNodeId(null);
+      setIsNavTreeDirty(true);
+    },
+    []
+  );
+
+  const handleExportEditedNavTree = useCallback(() => {
+    if (!activeNavTree || activeNavTree.nodes.length === 0) return;
+    const exportedSource = serializeNavTreeIntoKokoSource(activeNavSource, activeNavTree, {
+      name: activeManifestName,
+      manifiesto: activeManifiesto,
+    });
+    const filename = exportEditedNavFilename(openedFileBanner?.filename ?? activeManifestName);
+    const blob = new Blob([exportedSource], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [activeNavTree, activeNavSource, activeManifestName, activeManifiesto, openedFileBanner]);
 
   const handleToggleModuleActive = useCallback((idx: number) => {
     setModuleActiveMap((prev) => {
@@ -2331,6 +2490,13 @@ export default function KoriHelloWorldStudio() {
       setActiveManifestName(result.rimaName);
       setActiveManifiesto(result.evaluation.manifiesto);
       setActiveLayout(result.evaluation.layout);
+      setActiveIndice(result.evaluation.indice ?? null);
+      setActiveHistorial(result.evaluation.historial ?? null);
+      setActiveUiTree(result.evaluation.uiTree ?? null);
+      setActiveNavTree(result.evaluation.nav_tree ?? null);
+      setTreeMode(Boolean(result.evaluation.nav_tree && result.evaluation.nav_tree.nodes.length > 0));
+      setSelectedNavNode(null);
+      setActiveResiduoCaption(null);
       setActiveComposicion(null);
       setActiveTopology(null);
       setActiveReferencia(null);
@@ -2355,6 +2521,7 @@ export default function KoriHelloWorldStudio() {
       setInjectedResiduoLine(null);
       setImportError(null);
       setKokoCode(src);
+      setOpenedFileBanner(null);
       syncStudioTelemetry(
         result.rimaName,
         result.evaluation.telemetria,
@@ -2396,6 +2563,13 @@ export default function KoriHelloWorldStudio() {
       setActiveManifestName(result.rimaName);
       setActiveManifiesto(result.evaluation.manifiesto);
       setActiveLayout(result.evaluation.layout);
+      setActiveIndice(result.evaluation.indice ?? null);
+      setActiveHistorial(result.evaluation.historial ?? null);
+      setActiveUiTree(result.evaluation.uiTree ?? null);
+      setActiveNavTree(result.evaluation.nav_tree ?? null);
+      setTreeMode(Boolean(result.evaluation.nav_tree && result.evaluation.nav_tree.nodes.length > 0));
+      setSelectedNavNode(null);
+      setActiveResiduoCaption(null);
       setActiveComposicion(null);
       setActiveModulos(null);
       setModuleActiveMap({});
@@ -2417,6 +2591,7 @@ export default function KoriHelloWorldStudio() {
       setCanRollback(Boolean(result.evaluation.canRollback ?? ctx.snapshots.length > 0));
       setDesignSystemSourceOverride(src);
       setKokoCode(src);
+      setOpenedFileBanner(null);
       syncStudioTelemetry(
         result.rimaName,
         result.evaluation.telemetria,
@@ -2478,7 +2653,12 @@ export default function KoriHelloWorldStudio() {
   };
 
   return (
-    <div className="min-h-screen bg-[#E3E0D2] text-[#1D1D1B] font-['Nunito',sans-serif] p-4 md:p-8 select-none">
+    <AyniAccessibilityProvider accessibleMode={accessibleMode}>
+    <div
+      className={`min-h-screen bg-[#E3E0D2] text-[#1D1D1B] font-['Nunito',sans-serif] p-4 md:p-8 select-none transition-all ${
+        accessibleMode ? 'contrast-125' : ''
+      }`}
+    >
       {/* Top Pro Header */}
       <div className="max-w-7xl mx-auto mb-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-[#af9aca]/30 pb-4">
         <div>
@@ -2678,6 +2858,60 @@ export default function KoriHelloWorldStudio() {
             Telemetría
           </button>
 
+          <button
+            type="button"
+            data-testid="toggle-tree-mode"
+            aria-pressed={treeMode}
+            disabled={!activeNavTree || activeNavTree.nodes.length === 0}
+            onClick={() => setTreeMode((prev) => !prev)}
+            title={
+              activeNavTree && activeNavTree.nodes.length > 0
+                ? 'Mostrar u ocultar la vista de árbol de navegación fractal (NODO:)'
+                : 'Cargá un archivo .koko con bloques NODO: para activar el Modo Árbol'
+            }
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border shadow-sm transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
+              treeMode && activeNavTree
+                ? 'bg-[#af9aca] text-[#1D1D1B] border-[#1D1D1B]/30 hover:bg-[#a18bc0]'
+                : 'bg-white/80 text-[#1D1D1B] border-[#af9aca]/40 hover:bg-white'
+            }`}
+          >
+            <Network className="w-4 h-4" strokeWidth={treeMode ? 2.5 : 2} />
+            Modo Árbol
+          </button>
+
+          {activeNavTree && activeNavTree.nodes.length > 0 && (
+            <button
+              type="button"
+              data-testid="export-edited-nav-tree"
+              onClick={handleExportEditedNavTree}
+              title="Exportar el árbol de navegación actualizado como archivo .koko"
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border shadow-sm transition-all ${
+                isNavTreeDirty
+                  ? 'bg-[#e94e5a] text-white border-[#e94e5a] hover:bg-[#d83e4a]'
+                  : 'bg-white/80 text-[#1D1D1B] border-[#af9aca]/40 hover:bg-white'
+              }`}
+            >
+              <Download className="w-4 h-4" strokeWidth={isNavTreeDirty ? 2.5 : 2} />
+              Exportar árbol modificado
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="toggle-accessible-mode"
+            aria-pressed={accessibleMode}
+            onClick={() => setAccessibleMode((prev) => !prev)}
+            title="Activar o desactivar captions y descripciones visibles siempre con alto contraste"
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border shadow-sm transition-all ${
+              accessibleMode
+                ? 'bg-[#1D1D1B] text-white border-[#1D1D1B] hover:bg-black'
+                : 'bg-white/80 text-[#1D1D1B] border-[#af9aca]/40 hover:bg-white'
+            }`}
+          >
+            <Accessibility className="w-4 h-4" strokeWidth={accessibleMode ? 2.5 : 2} />
+            Modo accesible
+          </button>
+
           <PWAInstallButton variant="studio" />
         </div>
       </div>
@@ -2786,7 +3020,32 @@ export default function KoriHelloWorldStudio() {
         {/* Left Column: Visualizador Fractal 8D (7 cols) */}
         <div className="lg:col-span-7 flex flex-col gap-4">
           <div className="relative rounded-2xl overflow-hidden bg-[#1D1D1B] border border-[#af9aca]/30 shadow-xl aspect-square md:aspect-[4/3] flex items-center justify-center">
-            {activeModulos && activeModulos.length > 0 ? (
+            {treeMode && activeNavTree ? (() => {
+              const topoEntries = activeTopology ? Array.from(activeTopology.entries()) : [];
+              const getTopoColor = (names: string[]): string | undefined => {
+                const match = topoEntries.find(([k]) => names.includes(k.toLowerCase()));
+                if (!match) return undefined;
+                const val = parametroToDisplayString(match[1]).trim();
+                return /^#[0-9a-fA-F]{3,8}$/.test(val) || /^rgba?\(/i.test(val) ? val : undefined;
+              };
+              const derivedNavTheme: KokoTheme = activeUiTree?.theme ?? {
+                background: getTopoColor(['fondo', 'background', 'bg']) ?? '#E3E0D2',
+                primary: getTopoColor(['paleta', 'primary']) ?? '#af9aca',
+                accent: getTopoColor(['acento', 'accent']) ?? '#e94e5a',
+                tokens: [],
+              };
+              return (
+                <AyniFractalNav
+                  navTree={activeNavTree}
+                  theme={derivedNavTheme}
+                  accessibilityMode={accessibleMode}
+                  kokoName={activeManifestName}
+                  initialZoom={2.0}
+                  onNodeClick={handleNavNodeClick}
+                  onNodeDoubleClick={handleNavNodeDoubleClick}
+                />
+              );
+            })() : activeModulos && activeModulos.length > 0 ? (
               <KokoModuleContainer
                 modulos={activeModulos}
                 moduleActiveMap={moduleActiveMap}
@@ -3617,8 +3876,30 @@ export default function KoriHelloWorldStudio() {
             </div>
           </div>
 
+          {/* Vista accesible de imagen con caption (AyniContentRenderer) */}
+          {residuoImageUrl && activeResiduoCaption && (
+            <AyniContentRenderer
+              src={residuoImageUrl}
+              caption={activeResiduoCaption}
+              accessibleMode={accessibleMode}
+              className="bg-white/80 backdrop-blur-md p-3 border border-[#af9aca]/40 shadow-sm"
+            />
+          )}
+
+          {/* Panel de Historial de Seeds (Resumen + aria-label accesible) */}
+          {activeHistorial &&
+            ((activeHistorial.seedEntries && activeHistorial.seedEntries.length > 0) ||
+              activeHistorial.seeds.length > 0) && (
+              <AyniHistorialPanel
+                historial={activeHistorial}
+                accessibleMode={accessibleMode}
+              />
+            )}
+
           {/* Panel de Transparencia de Telemetría Declarativa (Fase E.5) */}
           <AyniTransparencyPanel
+            key={activeManifestName || activeTelemetriaRima || openedFileBanner?.filename || 'default'}
+            rimaName={activeManifestName || activeTelemetriaRima}
             onOpenConsentModal={
               activeTelemetria
                 ? () => {
@@ -3659,6 +3940,69 @@ export default function KoriHelloWorldStudio() {
 
         {/* Right Column: Dynamic AST Layout (si existe) o 8D Sliders & Lyapunov Status */}
         <div className="lg:col-span-5 flex flex-col gap-4">
+          {editingNavNodeId && activeNavTree && (() => {
+            const editingNode =
+              activeNavTree.nodes.find((n) => n.id === editingNavNodeId) ?? null;
+            if (!editingNode) return null;
+            const topoEntries = activeTopology ? Array.from(activeTopology.entries()) : [];
+            const getTopoColor = (names: string[]): string | undefined => {
+              const match = topoEntries.find(([k]) => names.includes(k.toLowerCase()));
+              if (!match) return undefined;
+              const val = parametroToDisplayString(match[1]).trim();
+              return /^#[0-9a-fA-F]{3,8}$/.test(val) || /^rgba?\(/i.test(val) ? val : undefined;
+            };
+            const navTheme: KokoTheme = activeUiTree?.theme ?? {
+              background: getTopoColor(['fondo', 'background', 'bg']) ?? '#E3E0D2',
+              primary: getTopoColor(['paleta', 'primary']) ?? '#af9aca',
+              accent: getTopoColor(['acento', 'accent']) ?? '#e94e5a',
+              tokens: [],
+            };
+            return (
+              <AyniNodeEditor
+                node={editingNode}
+                theme={navTheme}
+                accessibilityMode={accessibleMode}
+                onSave={handleSaveEditedNavNode}
+                onCancel={() => setEditingNavNodeId(null)}
+              />
+            );
+          })()}
+          {selectedNavNode && !editingNavNodeId && (() => {
+            const topoEntries = activeTopology ? Array.from(activeTopology.entries()) : [];
+            const getTopoColor = (names: string[]): string | undefined => {
+              const match = topoEntries.find(([k]) => names.includes(k.toLowerCase()));
+              if (!match) return undefined;
+              const val = parametroToDisplayString(match[1]).trim();
+              return /^#[0-9a-fA-F]{3,8}$/.test(val) || /^rgba?\(/i.test(val) ? val : undefined;
+            };
+            const navTheme: KokoTheme = activeUiTree?.theme ?? {
+              background: getTopoColor(['fondo', 'background', 'bg']) ?? '#E3E0D2',
+              primary: getTopoColor(['paleta', 'primary']) ?? '#af9aca',
+              accent: getTopoColor(['acento', 'accent']) ?? '#e94e5a',
+              tokens: [],
+            };
+            const resolvedResiduo = resolveResiduoForNavNode(selectedNavNode, {
+              image: residuoImageUrl,
+              audio: residuoAudioUrl,
+              model3d: residuo3dUrl,
+              caption: activeResiduoCaption,
+            });
+            return (
+              <AyniNodeContentPanel
+                node={selectedNavNode}
+                theme={navTheme}
+                residuoUrl={resolvedResiduo?.url ?? null}
+                residuoKind={resolvedResiduo?.kind ?? null}
+                residuoCaption={resolvedResiduo?.caption ?? null}
+                accessibilityMode={accessibleMode}
+                onClose={() => setSelectedNavNode(null)}
+                onViewResiduoOnCanvas={
+                  resolvedResiduo ? () => setTreeMode(false) : undefined
+                }
+                onActivateModulo={handleActivateModuleById}
+              />
+            );
+          })()}
           {activeLayout && activeLayout.length > 0 ? (
             <KokoDynamicLayout
               sections={activeLayout}
@@ -3851,6 +4195,19 @@ export default function KoriHelloWorldStudio() {
 
       </div>
 
+      {/* Renderizado de Componentes Semánticos Ayni (con descripcion heredada y modo accesible) */}
+      {activeUiTree && activeUiTree.sections.length > 0 && (
+        <div className="max-w-7xl mx-auto mt-6">
+          <AyniRenderer
+            tree={activeUiTree}
+            state8D={state8D}
+            modulos={activeModulos}
+            indice={activeIndice}
+            accessibleMode={accessibleMode}
+          />
+        </div>
+      )}
+
       {/* Code Modal */}
       <AnimatePresence>
         {showCodeModal && (
@@ -3913,5 +4270,6 @@ export default function KoriHelloWorldStudio() {
         />
       )}
     </div>
+    </AyniAccessibilityProvider>
   );
 }

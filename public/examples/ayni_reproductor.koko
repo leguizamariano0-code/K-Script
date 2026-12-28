@@ -12,6 +12,9 @@ FRECUENCIAS: 0.174 | 0.285 | 0.396 | 0.417 | 0.432 | 0.528 | 0.639 | 0.741 | 0.8
 
 TOPOLOGICOS: Nombre["Ayni Reproductor"] | Paleta["#af9aca"] | Acento["#e94e5a"] | Fondo["#E3E0D2"];
 
+MODULOS:
+    MODULO: Nombre["Reproductor"] | Tipo["app"] | Lazy[false] | Sandbox[false] | Z[0] | Descripcion["Reproductor de música con play/pause, carátula, barra de progreso, lista de canciones"] | Recurso["ui:reproductor_ayni"];
+
 Ui:Reproductor ~componente:Reproductor ~Amatista
 [^]: -Sinfonía 528--Audio Cuántico- ~alinear:centro
 
