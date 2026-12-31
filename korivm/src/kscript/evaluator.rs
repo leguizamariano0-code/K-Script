@@ -5222,12 +5222,9 @@ RESIDUO: Tipo["image"] | Caption["Atardecer en la playa con nubes dispersas"] | 
         assert_eq!(entries.len(), 2);
         assert_eq!(
             entries[0].resumen.as_deref(),
-            Some("Agrega botón de descarga al reproductor")
+            Some("Corrige layout del HUD")
         );
-        assert_eq!(
-            entries[1].resumen.as_deref(),
-            Some("Agrega botón de descarga al reproductor")
-        );
+        assert_eq!(entries[1].resumen.as_deref(), Some("Sube el cubo a LOD2"));
     }
 
     #[test]

@@ -1301,7 +1301,8 @@ MODULOS:
         let seeds_src = include_str!("../../examples/seeds_test.koko");
         let seeds_json = evaluate_koko_json(seeds_src);
         assert!(seeds_json.contains("\"ok\":true"));
-        assert!(seeds_json.contains("\"resumen\":\"Agrega botón de descarga al reproductor\""));
+        assert!(seeds_json.contains("\"resumen\":\"Corrige layout del HUD\""));
+        assert!(seeds_json.contains("\"resumen\":\"Sube el cubo a LOD2\""));
     }
 
     #[test]
